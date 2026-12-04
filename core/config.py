@@ -23,7 +23,6 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 CONF_FILE = Path(os.getenv("BOT_CONF_FILE") or (ROOT / "conf.yaml"))
-MODULES_DIR = Path(os.getenv("BOT_MODULES_DIR") or (ROOT / "modules"))
 
 KEY_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
@@ -77,6 +76,30 @@ def load_conf() -> dict:
     _cache["stamp"] = stamp
     _cache["conf"] = conf
     return conf
+
+
+def _modules_dir() -> Path:
+    """Каталог клонов модулей — вне репозитория ядра.
+
+    Порядок: BOT_MODULES_DIR > modules_dir из conf.yaml > каталог рядом
+    с репозиторием (<repo>/../.modules). Внутрь репозитория клоны не попадают,
+    поэтому рабочее дерево ядра остаётся чистым.
+    """
+    env_value = (os.getenv("BOT_MODULES_DIR") or "").strip()
+    if env_value:
+        return Path(env_value).expanduser().resolve()
+
+    try:
+        raw = load_conf().get("modules_dir")
+    except ConfigError:
+        raw = None
+    if isinstance(raw, str) and raw.strip():
+        return Path(raw.strip()).expanduser().resolve()
+
+    return (ROOT.parent / ".modules").resolve()
+
+
+MODULES_DIR = _modules_dir()
 
 
 def brand() -> dict:

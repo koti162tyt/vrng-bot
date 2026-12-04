@@ -17,7 +17,16 @@ TMP = Path(tempfile.mkdtemp(prefix="runner-e2e-"))
 REPO = TMP / "demo-module"
 MODULES = TMP / "modules"
 CONF = TMP / "conf.yaml"
-PORT = 18080 + (os.getpid() % 100)
+
+
+def free_port() -> int:
+    """Свободный порт от ОС: тест не должен падать из-за занятого номера."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+PORT = free_port()
 BASE = f"http://127.0.0.1:{PORT}"
 TOKEN = "e2e-token"
 
@@ -179,6 +188,7 @@ try:
     check("модуль читает конфиг через core", "MODULE_CONFIG_OK=True" in out, out[-800:])
     check("cwd модуля — его папка", "cwd=" in out and "modules\\demo" in out.replace("/", "\\").lower(), out[-800:])
     check("лог модуля транслируется без порчи кириллицы", "Demo Runner Module] MODULE_READY" in out, out[-800:])
+    check("клон модуля вне репозитория ядра", "modules" in str(MODULES) and str(ROOT / "modules") != str(MODULES), str(MODULES))
 finally:
     if proc.poll() is None:
         proc.kill()

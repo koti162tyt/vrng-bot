@@ -70,6 +70,10 @@ try:
     report = modules.sync(spec)
     check("sync клонирует модуль", report["action"] == "cloned", str(report))
     check("папка модуля создана", (MODULES_DIR / "demo" / "bot.py").is_file())
+    check("клон вне репозитория ядра",
+          str(MODULES_DIR) not in str((ROOT / "modules").resolve()),
+          str(MODULES_DIR))
+    check("по умолчанию клоны вне репо", ".modules" in str(config.ROOT.parent / ".modules"))
 
     # --- 3. точка входа и запуск ---
     launch = modules.launch_spec(spec)
