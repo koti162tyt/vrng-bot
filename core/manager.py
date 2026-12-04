@@ -1,0 +1,400 @@
+"""
+Менеджер модулей: каждый объявленный модуль работает своим процессом.
+
+Модули запускаются параллельно и не зависят друг от друга: падение одного
+не трогает остальные. Переключение «включён/выключен» и рестарт применяются
+на ходу — без перезапуска панели и без перезапуска соседних модулей.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Callable
+
+from . import config, modules
+
+# Как часто проверять conf.yaml на изменение состава модулей.
+RECONCILE_INTERVAL = 5.0
+
+
+class ModuleRuntime:
+    """Один запущенный модуль: процесс, супервизор, счётчики."""
+
+    def __init__(self, key: str) -> None:
+        self.key = key
+        self.name = key
+        self.entry: str | None = None
+        self.workdir: str | None = None
+        self.proc: subprocess.Popen | None = None
+        self.thread: threading.Thread | None = None
+        self.stop_event = threading.Event()
+        self.restarts = 0
+        self.started_at: float | None = None
+        self.state = "stopped"       # stopped | starting | running | restarting | failed
+        self.last_error: str | None = None
+        self.exit_code: int | None = None
+        # Номер поколения: супервизор пишет состояние, только если оно его.
+        self.generation = 0
+        # Защита от одновременного старта из реконсилера и из панели.
+        self.op_lock = threading.RLock()
+        # Модуль завершился штатно или исчерпал рестарты — сам не поднимаем.
+        self.auto_start_blocked = False
+
+    def pid(self) -> int | None:
+        proc = self.proc
+        return proc.pid if proc is not None and proc.poll() is None else None
+
+    def uptime(self) -> float:
+        if self.state != "running" or self.started_at is None:
+            return 0.0
+        return time.monotonic() - self.started_at
+
+    def snapshot(self) -> dict:
+        return {
+            "key": self.key,
+            "name": self.name,
+            "entry": Path(self.entry).name if self.entry else None,
+            "workdir": self.workdir,
+            "state": self.state,
+            "pid": self.pid(),
+            "uptime": round(self.uptime(), 1),
+            "restarts": self.restarts,
+            "last_error": self.last_error,
+            "exit_code": self.exit_code,
+        }
+
+
+class ModuleManager:
+    """Держит по супервизору на каждый включённый модуль."""
+
+    def __init__(
+        self,
+        stop_event: threading.Event,
+        supervisor: dict,
+        on_log: Callable[[str, str], None] | None = None,
+        index_of: Callable[[str], int] | None = None,
+    ) -> None:
+        self._stop = stop_event
+        self._delay = supervisor["delay"]
+        self._max_restarts = supervisor["max_restarts"]
+        self._reset_after = supervisor["reset_after"]
+        self._on_log = on_log
+        self._index_of = index_of
+
+        self._lock = threading.Lock()
+        self._runtimes: dict[str, ModuleRuntime] = {}
+        self._reconciler: threading.Thread | None = None
+
+    # --------------------------------------------------------
+    # чтение состояния
+    # --------------------------------------------------------
+    def snapshot(self) -> dict[str, dict]:
+        with self._lock:
+            return {key: rt.snapshot() for key, rt in self._runtimes.items()}
+
+    def running_keys(self) -> list[str]:
+        with self._lock:
+            return [key for key, rt in self._runtimes.items() if rt.state == "running"]
+
+    def get(self, key: str) -> ModuleRuntime | None:
+        with self._lock:
+            return self._runtimes.get(key)
+
+    # --------------------------------------------------------
+    # управление
+    # --------------------------------------------------------
+    def _log(self, key: str, stream: str, line: str) -> None:
+        if self._on_log is not None:
+            try:
+                self._on_log(key, stream, line)
+            except Exception:
+                pass
+
+    def start_module(self, spec: config.ModuleSpec, do_sync: bool = True) -> dict:
+        """Синхронизирует и запускает модуль. Возвращает отчёт."""
+        sync_report: dict = {"key": spec.key, "action": None, "error": None}
+
+        if do_sync:
+            try:
+                sync_report = modules.sync(spec)
+            except modules.ModuleError as e:
+                sync_report = {"key": spec.key, "error": str(e), "action": None}
+
+            if sync_report.get("error"):
+                with self._lock:
+                    rt = self._runtimes.setdefault(spec.key, ModuleRuntime(spec.key))
+                    rt.state = "failed"
+                    rt.last_error = sync_report["error"]
+                return sync_report
+
+        try:
+            launch = modules.launch_spec(spec)
+        except modules.ModuleError as e:
+            with self._lock:
+                rt = self._runtimes.setdefault(spec.key, ModuleRuntime(spec.key))
+                rt.state = "failed"
+                rt.last_error = str(e)
+            sync_report["error"] = str(e)
+            return sync_report
+
+        with self._lock:
+            rt = self._runtimes.get(spec.key) or ModuleRuntime(spec.key)
+            self._runtimes[spec.key] = rt
+
+        # Один старт на модуль: реконсилер и панель не должны поднять два процесса.
+        with rt.op_lock:
+            with self._lock:
+                if rt.proc is not None and rt.proc.poll() is None:
+                    return {**sync_report, "already_running": True}
+
+                rt.generation += 1
+                generation = rt.generation
+                rt.name = launch["name"]
+                rt.entry = launch["entry"]
+                rt.workdir = launch["workdir"]
+                rt.restarts = 0
+                rt.state = "starting"
+                rt.last_error = None
+                rt.exit_code = None
+                rt.auto_start_blocked = False
+                rt.stop_event = threading.Event()
+
+                thread = threading.Thread(
+                    target=self._supervise,
+                    args=(rt, dict(launch), generation),
+                    daemon=True,
+                    name=f"module-{spec.key}",
+                )
+                rt.thread = thread
+                thread.start()
+
+        return {**sync_report, "already_running": False}
+
+    def stop_module(self, key: str, timeout: float = 10.0) -> bool:
+        """Гасит модуль. Панель и остальные модули продолжают работу."""
+        with self._lock:
+            rt = self._runtimes.get(key)
+            if rt is None:
+                return False
+            rt.stop_event.set()
+            rt.generation += 1        # старый супервизор больше не хозяин
+            rt.auto_start_blocked = True
+            proc = rt.proc
+            rt.state = "stopped"
+
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+
+        with self._lock:
+            rt = self._runtimes.get(key)
+            if rt is not None:
+                rt.proc = None
+                rt.started_at = None
+                rt.state = "stopped"
+        print(f"[modules] {key} остановлен", flush=True)
+        return True
+
+    def restart_module(self, key: str) -> bool:
+        """Горячий перезапуск одного модуля, без панели и без соседей.
+
+        Синхронизация отключена: рестарт не должен откатывать локальные правки
+        и не должен упираться в git, когда модуль правили вручную.
+        """
+        rt = self.get(key)
+        if rt is None:
+            return False
+        spec = self._spec_for(key)
+        if spec is None:
+            return False
+        with rt.op_lock:
+            self.stop_module(key)
+            self.start_module(spec, do_sync=False)
+        print(f"[modules] {key} перезапущен", flush=True)
+        return True
+
+    def stop_all(self, timeout: float = 5.0) -> None:
+        with self._lock:
+            keys = list(self._runtimes)
+        for key in keys:
+            self.stop_module(key, timeout=timeout)
+
+    def _spec_for(self, key: str) -> config.ModuleSpec | None:
+        try:
+            for spec in config.module_specs():
+                if spec.key == key:
+                    return spec
+        except config.ConfigError:
+            return None
+        return None
+
+    # --------------------------------------------------------
+    # автоматическое применение изменений conf.yaml
+    # --------------------------------------------------------
+    def reconcile(self) -> dict:
+        """Приводит набор процессов в соответствие с conf.yaml.
+
+        Вызывается периодически и после явных действий из панели: включённый
+        модуль поднимается, выключенный гасится, остальные не затрагиваются.
+        """
+        try:
+            specs = config.module_specs()
+        except config.ConfigError as e:
+            print(f"[modules] conf.yaml: {e}", flush=True)
+            return {"error": str(e), "started": [], "stopped": []}
+
+        wanted = {spec.key: spec for spec in specs if spec.enabled}
+
+        with self._lock:
+            known = set(self._runtimes)
+
+        started, stopped = [], []
+        for key in list(wanted):
+            rt = self.get(key)
+            if rt is None:
+                self.start_module(wanted[key])
+                started.append(key)
+                continue
+            if rt.state in ("failed", "stopped") and rt.auto_start_blocked:
+                # Модуль упал или завершился сам: автоматически не воскрешаем,
+                # иначе падение в цикле будет держать панель в вечном рестарте.
+                continue
+            if rt.state in ("running", "starting", "restarting"):
+                continue
+            self.start_module(wanted[key], do_sync=False)
+            started.append(key)
+
+        for key in known - set(wanted):
+            self.stop_module(key)
+            stopped.append(key)
+
+        return {"started": started, "stopped": stopped, "error": None}
+
+    def start_reconciler(self) -> None:
+        """Фоновый цикл: правка conf.yaml применяется без рестарта панели."""
+        if self._reconciler is not None:
+            return
+
+        def loop() -> None:
+            self.reconcile()
+            while not self._stop.wait(RECONCILE_INTERVAL):
+                self.reconcile()
+
+        self._reconciler = threading.Thread(target=loop, daemon=True, name="module-reconciler")
+        self._reconciler.start()
+
+    # --------------------------------------------------------
+    # супервизор одного модуля
+    # --------------------------------------------------------
+    def _supervise(self, rt: ModuleRuntime, launch: dict, generation: int) -> None:
+        entry = launch["entry"]
+        workdir = launch["workdir"]
+        display = launch["name"]
+        restarts = 0
+        started_at: float | None = None
+
+        def alive() -> bool:
+            """Нас не остановили и поколение не сменилось."""
+            return (
+                not rt.stop_event.is_set()
+                and not self._stop.is_set()
+                and rt.generation == generation
+            )
+
+        while alive():
+            env = dict(os.environ)
+            env.update(launch.get("env") or {})
+            try:
+                proc = subprocess.Popen(
+                    [sys.executable, "-u", entry],
+                    cwd=workdir,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                    env=env,
+                )
+            except OSError as e:
+                with self._lock:
+                    rt.state = "failed"
+                    rt.last_error = f"не удалось запустить: {e}"
+                    rt.auto_start_blocked = True
+                print(f"[modules] {rt.key}: {e}", flush=True)
+                return
+
+            with self._lock:
+                rt.proc = proc
+                rt.started_at = time.monotonic()
+                rt.state = "running"
+                rt.exit_code = None
+            started_at = time.monotonic()
+            print(f"[modules] {display} запущен (PID {proc.pid}) из {workdir}", flush=True)
+
+            try:
+                for line in iter(proc.stdout.readline, ""):
+                    line = line.rstrip("\n")
+                    print(f"[{display}] {line}", flush=True)
+                    self._log(rt.key, "stdout", line)
+            except Exception as e:
+                print(f"[modules] {rt.key}: ошибка чтения stdout: {e}", flush=True)
+
+            proc.wait()
+            with self._lock:
+                rt.proc = None
+                rt.started_at = None
+
+            if not alive():
+                return
+
+            code = proc.returncode
+            uptime = time.monotonic() - (started_at or time.monotonic())
+            with self._lock:
+                rt.exit_code = code
+
+            if code == 0:
+                # Модуль завершился сам: не воскрешаем, но и не считаем ошибкой.
+                with self._lock:
+                    rt.state = "stopped"
+                    rt.last_error = None
+                    rt.auto_start_blocked = True
+                print(f"[modules] {display} завершился штатно", flush=True)
+                return
+
+            if uptime >= self._reset_after and restarts > 0:
+                print(f"[modules] {display}: uptime {uptime:.0f}s — счётчик сброшен", flush=True)
+                restarts = 0
+
+            if restarts >= self._max_restarts:
+                with self._lock:
+                    rt.state = "failed"
+                    rt.last_error = f"лимит рестартов ({self._max_restarts}), код {code}"
+                    rt.auto_start_blocked = True
+                print(f"[modules] {display}: лимит рестартов ({self._max_restarts})", flush=True)
+                return
+
+            restarts += 1
+            with self._lock:
+                rt.state = "restarting"
+                rt.restarts += 1
+                rt.last_error = f"упал (код {code}), рестарт {restarts}/{self._max_restarts}"
+            print(f"[modules] {display} упал (код {code}), "
+                  f"рестарт {restarts}/{self._max_restarts}", flush=True)
+
+            if rt.stop_event.wait(timeout=self._delay):
+                return

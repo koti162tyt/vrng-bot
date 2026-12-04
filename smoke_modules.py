@@ -96,10 +96,13 @@ try:
     check("sync обновляет модуль", report["action"] == "updated", str(report))
     check("новый файл появился", (MODULES_DIR / "demo" / "extra.py").is_file())
 
-    # --- 5. активный модуль ---
-    check("resolve_active берёт первый", modules.resolve_active().key == "demo")
-    config.write_active_module("demo")
-    check("active_module.txt пишется", config.active_module_key() == "demo")
+    # --- 5. объявленные модули ---
+    check("resolve_all возвращает все", [s.key for s in modules.resolve_all()] == ["demo"])
+    check("enabled по умолчанию включён", config.enabled_specs()[0].key == "demo")
+    config.save_enabled([])
+    check("save_enabled выключает модуль", config.enabled_specs() == [])
+    config.save_enabled(["demo"])
+    check("save_enabled включает модуль", [s.key for s in config.enabled_specs()] == ["demo"])
 
     # --- 6. защита от выхода за папку модуля ---
     (MODULES_DIR / "demo" / "module.yaml").write_text("entry: ../escape.py\n", encoding="utf-8")

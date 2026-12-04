@@ -1,9 +1,9 @@
 """
-Пакет раннера: конфиг и реестр модулей.
+Пакет раннера: конфиг, реестр модулей и менеджер процессов.
 
-Панель (main.py) и супервизор работают только через эти два модуля.
+Панель (main.py) работает только через эти модули.
 """
 
-from . import config, modules
+from . import config, manager, modules
 
-__all__ = ["config", "modules"]
+__all__ = ["config", "manager", "modules"]

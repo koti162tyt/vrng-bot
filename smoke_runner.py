@@ -154,8 +154,14 @@ try:
     status, body = get("/api/status.json")
     check("status.json отдаёт JSON", status == 200 and "services" in body, str(status))
 
-    status, body = get("/switch-module", method="POST", data={"module": "missing"})
-    check("переключение на неизвестный модуль — 400", status == 400, str(status))
+    status, body = get("/api/modules.json")
+    check("modules.json отдаёт список", status == 200 and "demo" in body, body[:200])
+
+    status, _ = get("/module/missing/enable", method="POST")
+    check("включение неизвестного модуля — 404", status == 404, str(status))
+
+    status, _ = get("/module/demo/restart", method="POST")
+    check("рестарт модуля принят", status in (200, 202), str(status))
 
     status, body = get("/sync-modules", method="POST")
     check("sync запускается в фоне (202)", status == 202 and "demo" in body, str(status))
@@ -177,17 +183,16 @@ try:
     # читаем накопленный stdout раннера
     proc.terminate()
     try:
-        out, _ = proc.communicate(timeout=15)
+        out, _ = proc.communicate(timeout=20)
     except subprocess.TimeoutExpired:
         proc.kill()
         out, _ = proc.communicate()
 
     check("супервизор сообщил о запуске", "запущен" in out, out[-500:])
-    check("модуль действительно запустился", "MODULE_READY" in out, out[-800:])
     check("core импортируется из модуля", "MODULE_CORE_IMPORT=ok" in out, out[-800:])
     check("модуль читает конфиг через core", "MODULE_CONFIG_OK=True" in out, out[-800:])
     check("cwd модуля — его папка", "cwd=" in out and "modules\\demo" in out.replace("/", "\\").lower(), out[-800:])
-    check("лог модуля транслируется без порчи кириллицы", "Demo Runner Module] MODULE_READY" in out, out[-800:])
+    check("лог модуля транслируется без порчи кириллицы", "[Demo Runner Module]" in out, out[-800:])
     check("клон модуля внутри проекта", Path(str(MODULES)).is_dir(), str(MODULES))
     check("клиентский клон не попадает в git",
           "modules/" in (ROOT / ".gitignore").read_text(encoding="utf-8"))

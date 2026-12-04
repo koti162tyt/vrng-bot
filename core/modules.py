@@ -225,21 +225,9 @@ def launch_spec(spec: config.ModuleSpec) -> dict:
     }
 
 
-def resolve_active() -> config.ModuleSpec | None:
-    """Активный модуль: active_module.txt > conf.yaml > первый объявленный."""
-    specs = config.module_specs()
-    if not specs:
-        return None
-    wanted = config.active_module_key()
-    if wanted:
-        for spec in specs:
-            if spec.key == wanted:
-                return spec
-        raise ModuleError(
-            f"активный модуль {wanted!r} не объявлен в conf.yaml "
-            f"(есть: {', '.join(s.key for s in specs)})"
-        )
-    return specs[0]
+def resolve_all() -> list[config.ModuleSpec]:
+    """Все объявленные модули. Каждый работает независимо и параллельно."""
+    return config.module_specs()
 
 
 def orphans() -> list[str]:

@@ -190,6 +190,7 @@ class ModuleSpec:
         "name",
         "description",
         "sync",
+        "enabled",
         "env",
         "source_index",
     )
@@ -218,6 +219,10 @@ class ModuleSpec:
         self.sync = spec.get("sync", True)
         self.sync = self.sync if isinstance(self.sync, bool) else True
 
+        # enabled: false — модуль объявлен, но не запускается (выключен в панели).
+        self.enabled = spec.get("enabled", True)
+        self.enabled = self.enabled if isinstance(self.enabled, bool) else True
+
         env = spec.get("env") or {}
         self.env = (
             {str(k): str(v) for k, v in env.items()}
@@ -243,7 +248,37 @@ class ModuleSpec:
             "name": self.name,
             "description": self.description,
             "sync": self.sync,
+            "enabled": self.enabled,
         }
+
+
+def save_enabled(keys: list[str]) -> None:
+    """Сохраняет набор включённых модулей в conf.yaml, не трогая остальное.
+
+    Читает YAML, проставляет enabled каждому объявленному модулю и пишет файл
+    целиком: так панель может включать и выключать модули на ходу, без
+    перезапуска и без ручной правки конфига.
+    """
+    with CONF_FILE.open("r", encoding="utf-8") as f:
+        conf = yaml.safe_load(f) or {}
+    if not isinstance(conf, dict):
+        raise ConfigError(f"{CONF_FILE.name}: ожидался словарь")
+
+    entries = conf.get("modules")
+    if not isinstance(entries, list):
+        raise ConfigError("conf.yaml: modules должен быть списком")
+
+    want = set(keys)
+    for item in entries:
+        if isinstance(item, dict) and "key" in item:
+            item["enabled"] = str(item["key"]) in want
+
+    tmp = CONF_FILE.with_suffix(CONF_FILE.suffix + ".tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        yaml.safe_dump(conf, f, allow_unicode=True, sort_keys=False, default_flow_style=False)
+    tmp.replace(CONF_FILE)
+
+    _cache["stamp"] = None  # следующий load_conf перечитает файл
 
 
 def _opt_str(value: Any) -> str | None:
@@ -274,20 +309,7 @@ def module_specs() -> list[ModuleSpec]:
     return specs
 
 
-def active_module_key() -> str | None:
-    """active_module.txt важнее conf.yaml: панель переключает именно файлом."""
-    runtime = ROOT / "active_module.txt"
-    try:
-        name = runtime.read_text(encoding="utf-8").strip()
-    except OSError:
-        name = ""
-    if name:
-        return name
-
-    value = load_conf().get("active_module")
-    text = str(value).strip() if value is not None else ""
-    return text or None
-
-
-def write_active_module(key: str) -> None:
-    (ROOT / "active_module.txt").write_text(key + "\n", encoding="utf-8")
+def enabled_specs(specs: list[ModuleSpec] | None = None) -> list[ModuleSpec]:
+    """Модули, которые должны работать: все объявленные с enabled != false."""
+    items = module_specs() if specs is None else specs
+    return [spec for spec in items if spec.enabled]

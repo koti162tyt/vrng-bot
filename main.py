@@ -1,18 +1,17 @@
 """
 Панель раннера. Одна страница / со статусом сервиса и управлением.
 
-Модули объявляются ТОЛЬКО в conf.yaml (git-ссылки). Панель их не добавляет:
-она синхронизирует объявленные репозитории, показывает состояние и
-переключает активный модуль.
+Модули объявляются ТОЛЬКО в conf.yaml (git-ссылки) и работают одновременно:
+у каждого свой процесс и свой супервизор. Панель показывает состояние,
+включает, выключает и перезапускает отдельные модули — на ходу, не трогая
+ни панель, ни соседние модули.
 
-Активный модуль: active_module.txt > conf.yaml > первый объявленный.
 Роли панели — env ADMIN_TOKEN_OWNER / ADMIN_TOKEN_ADMIN / ADMIN_TOKEN_JUNIOR.
 """
 
 import html as html_escape
 import os
 import signal
-import subprocess
 import sys
 import threading
 import time
@@ -25,6 +24,7 @@ from flask import Flask, Response, jsonify, request
 
 from core import config as core_config
 from core import modules as core_modules
+from core.manager import ModuleManager
 
 from status_registry import (
     append_log,
@@ -49,7 +49,6 @@ except ImportError:
 # ============================================================
 CONF_FILE = core_config.CONF_FILE
 PROMPT_FILE = core_config.ROOT / "system_prompt.txt"
-RUNTIME_MODULE_FILE = core_config.ROOT / "active_module.txt"
 
 SERVER = core_config.server_config()
 PORT = SERVER["port"]
@@ -58,11 +57,6 @@ SELF_URL = SERVER["self_url"]
 PING_INTERVAL = SERVER["self_ping_seconds"]
 
 SUPERVISOR = core_config.supervisor_config()
-SUPERVISOR_DELAY = SUPERVISOR["delay"]
-MAX_RESTARTS = SUPERVISOR["max_restarts"]
-RESTART_RESET_AFTER = SUPERVISOR["reset_after"]
-
-BOT_INDEX = 0
 
 # Кириллица в логах не должна зависеть от кодовой страницы консоли.
 for _stream in (sys.stdout, sys.stderr):
@@ -73,11 +67,7 @@ for _stream in (sys.stdout, sys.stderr):
 
 app = Flask(__name__)
 
-_state_lock = threading.Lock()
-current_proc = None
 _stop = threading.Event()
-_supervisor_lock = threading.Lock()
-
 _sync_lock = threading.Lock()
 _sync_state = {
     "running": False,
@@ -88,13 +78,33 @@ _sync_state = {
     "error": None,
 }
 
+# Индекс в status_registry соответствует порядку объявления в conf.yaml.
+_index_cache: dict[str, int] = {}
+
+
+def _index_of(key: str) -> int:
+    return _index_cache.get(key, 0)
+
+
+def _module_log(key: str, stream: str, line: str) -> None:
+    index = _index_of(key)
+    append_log(index, stream, line)
+
+
+manager = ModuleManager(
+    stop_event=_stop,
+    supervisor=SUPERVISOR,
+    on_log=_module_log,
+    index_of=_index_of,
+)
+
 
 # ============================================================
 # РОЛИ И ПРАВА (из env)
 # ============================================================
 ROLE_PERMISSIONS = {
-    "owner": frozenset({"view", "prompt", "restart_bot", "restart_all", "sync"}),
-    "admin": frozenset({"view", "prompt", "restart_bot", "sync"}),
+    "owner": frozenset({"view", "prompt", "restart_bot", "restart_all", "sync", "toggle"}),
+    "admin": frozenset({"view", "prompt", "restart_bot", "sync", "toggle"}),
     "junior": frozenset({"view"}),
 }
 
@@ -150,15 +160,15 @@ UI_DEFAULTS = {
     },
     "labels": {
         "controls_heading": "⚙️ Управление",
-        "restart_bot": "🔄 Перезапустить модуль",
-        "hard_restart": "☠️ Жёсткий рестарт",
+        "restart_bot": "🔄 Перезапустить все модули",
+        "hard_restart": "☠️ Жёсткий рестарт панели",
         "module_heading": "🎛️ Модули",
         "module_sync": "🔄 Синхронизировать",
-        "module_hint": "Список берётся из conf.yaml. Чтобы добавить модуль, впиши его git-ссылку в modules.",
+        "module_hint": "Список берётся из conf.yaml. Включение и выключение применяется сразу, без перезапуска панели.",
         "prompt_heading": "📝 Системный промпт",
         "save_prompt": "💾 Сохранить промпт",
         "prompt_hint": "Файл: system_prompt.txt. Изменения применяются со следующего сообщения.",
-        "login_heading": "🧹 Панель управления",
+        "login_heading": "Панель управления",
         "login_hint": "Введи токен доступа",
         "login_button": "Войти",
     },
@@ -237,14 +247,6 @@ def _hex_shift(hex_color: str, delta: int) -> str:
 # ============================================================
 # МОДУЛИ
 # ============================================================
-def _active_spec():
-    try:
-        return core_modules.resolve_active()
-    except (core_config.ConfigError, core_modules.ModuleError) as e:
-        print(f"[modules] активный модуль: {e}", flush=True)
-        return None
-
-
 def _module_rows() -> list[dict]:
     """Состояние каждого объявленного модуля для панели."""
     try:
@@ -252,24 +254,24 @@ def _module_rows() -> list[dict]:
     except core_config.ConfigError as e:
         return [{"error": str(e)}]
 
-    active = None
-    try:
-        active = core_config.active_module_key()
-    except core_config.ConfigError:
-        pass
-
+    live = manager.snapshot()
     rows = []
     for spec in specs:
         directory = core_modules.module_dir(spec)
+        rt = live.get(spec.key) or {}
         row = {
             "key": spec.key,
             "source": spec.location,
             "kind": "git" if spec.is_git else "path",
             "present": directory.is_dir(),
-            "active": spec.key == active or (active is None and spec is specs[0]),
-            "entry": None,
+            "enabled": spec.enabled,
+            "state": rt.get("state", "stopped"),
+            "pid": rt.get("pid"),
+            "uptime": rt.get("uptime", 0),
+            "restarts": rt.get("restarts", 0),
             "name": spec.name or spec.key,
-            "error": None,
+            "entry": None,
+            "error": rt.get("last_error"),
             "cloned": (directory / ".git").is_dir(),
         }
         if row["present"]:
@@ -282,6 +284,103 @@ def _module_rows() -> list[dict]:
                 row["error"] = str(e)
         rows.append(row)
     return rows
+
+
+def _state_badge(row: dict) -> str:
+    state = row["state"]
+    colors = {
+        "running": "var(--primary-color)",
+        "starting": "#d97706",
+        "restarting": "#d97706",
+        "failed": "var(--danger-color)",
+        "stopped": "var(--gray)",
+    }
+    text = {
+        "running": f"работает · PID {row['pid']}" if row["pid"] else "работает",
+        "starting": "запускается",
+        "restarting": "перезапускается",
+        "failed": "ошибка",
+        "stopped": "остановлен",
+    }.get(state, state)
+    return (f'<b style="color:{colors.get(state, "var(--gray)")}">'
+            f"{html_escape.escape(text)}</b>")
+
+
+def _module_button(row: dict) -> str:
+    label = row["name"]
+    key = row["key"]
+    running = row["state"] in ("running", "starting", "restarting")
+
+    if not row["present"] and row["enabled"]:
+        style = ("background:var(--white);color:var(--gray);"
+                 "border:1px solid var(--border-color);cursor:not-allowed;opacity:0.6;")
+        onclick = " disabled title=\"Модуль ещё не синхронизирован\""
+        suffix = ""
+    else:
+        style = ("background:var(--white);color:var(--dark);"
+                 "border:1px solid var(--border-color);cursor:pointer;")
+        action = "disable" if row["enabled"] else "enable"
+        title = "Выключить" if row["enabled"] else "Включить"
+        onclick = (f' onclick="moduleToggle(\'{key}\',\'{action}\')" '
+                   f'title="{title}"')
+        suffix = " ⏻"
+
+    return (
+        '<span style="display:inline-flex;align-items:center;gap:6px;">'
+        '<button type="button"' + onclick +
+        ' style="padding:10px 20px;border-radius:8px;font-weight:600;' + style + '">' +
+        html_escape.escape(label) + suffix + '</button>'
+        '<button type="button" onclick="moduleRestart(\'' + key + '\')" '
+        'title="Перезапустить только этот модуль" '
+        'style="padding:10px 12px;border-radius:8px;border:1px solid var(--border-color);'
+        'background:var(--white);color:var(--dark);cursor:pointer;">'
+        + ("↻" if running else "▶") + '</button>'
+        "</span>"
+    )
+
+
+def _module_table(rows: list[dict]) -> str:
+    if not rows:
+        return '<p style="color:var(--gray);font-size:0.9em;margin:0 0 12px;">В conf.yaml нет секции modules.</p>'
+    if len(rows) == 1 and "key" not in rows[0] and rows[0].get("error"):
+        return (
+            '<p style="color:var(--danger-color);font-size:0.9em;margin:0 0 12px;">'
+            + html_escape.escape(rows[0]["error"]) + "</p>"
+        )
+
+    tr = []
+    for row in rows:
+        extra = []
+        if not row["enabled"]:
+            extra.append("выключен")
+        if not row["present"]:
+            extra.append("не синхронизирован")
+        if row["uptime"]:
+            extra.append(f"{int(row['uptime'])} с")
+        if row["restarts"]:
+            extra.append(f"рестартов: {row['restarts']}")
+        if row["error"]:
+            extra.append('<span style="color:var(--danger-color)">'
+                         + html_escape.escape(str(row["error"])) + "</span>")
+
+        tr.append(
+            "<tr>"
+            f'<td style="padding:8px 12px;border-bottom:1px solid var(--border-color);"><code>{html_escape.escape(row["key"])}</code></td>'
+            f'<td style="padding:8px 12px;border-bottom:1px solid var(--border-color);font-size:0.88em;color:var(--gray);word-break:break-all;">{html_escape.escape(row["source"])}</td>'
+            f'<td style="padding:8px 12px;border-bottom:1px solid var(--border-color);font-size:0.88em;">{_state_badge(row)}</td>'
+            f'<td style="padding:8px 12px;border-bottom:1px solid var(--border-color);font-size:0.85em;color:var(--gray);">{" · ".join(extra) or "—"}</td>'
+            "</tr>"
+        )
+
+    return (
+        '<table style="width:100%;border-collapse:collapse;margin-bottom:16px;font-size:0.9em;">'
+        '<thead><tr style="text-align:left;color:var(--gray);font-size:0.85em;">'
+        '<th style="padding:8px 12px;">Ключ</th>'
+        '<th style="padding:8px 12px;">Источник</th>'
+        '<th style="padding:8px 12px;">Состояние</th>'
+        '<th style="padding:8px 12px;">Детали</th>'
+        "</tr></thead><tbody>" + "".join(tr) + "</tbody></table>"
+    )
 
 
 # ============================================================
@@ -309,124 +408,6 @@ def _self_ping():
 
 
 # ============================================================
-# СУПЕРВИЗОР
-# ============================================================
-def _supervise():
-    global current_proc
-
-    if not _supervisor_lock.acquire(blocking=False):
-        print("[supervisor] уже запущен, второй поток не стартую", flush=True)
-        return
-
-    try:
-        spec = _active_spec()
-        if spec is None:
-            print("[supervisor] активного модуля нет — нечего запускать", flush=True)
-            return
-
-        # Первичная синхронизация объявленного модуля: клон или обновление.
-        try:
-            report = core_modules.sync(spec)
-            if report.get("error"):
-                print(f"[supervisor] синхронизация {spec.key}: {report['error']}", flush=True)
-            elif report.get("action"):
-                print(f"[supervisor] синхронизация {spec.key}: {report['action']}", flush=True)
-        except core_modules.ModuleError as e:
-            print(f"[supervisor] синхронизация {spec.key}: {e}", flush=True)
-
-        try:
-            launch = core_modules.launch_spec(spec)
-        except core_modules.ModuleError as e:
-            print(f"[supervisor] модуль не готов: {e}", flush=True)
-            mark_permanently_failed(BOT_INDEX, None)
-            return
-
-        bot_file = launch["entry"]
-        bot_name = launch["name"]
-
-        restarts = 0
-        started_at = None
-
-        while not _stop.is_set():
-            env = dict(os.environ)
-            env.update(launch["env"])
-            try:
-                proc = subprocess.Popen(
-                    [sys.executable, "-u", bot_file],
-                    cwd=launch["workdir"],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    bufsize=1,
-                    env=env,
-                )
-            except OSError as e:
-                print(f"[supervisor] не смог запустить {bot_file}: {e}", flush=True)
-                mark_permanently_failed(BOT_INDEX, 1)
-                return
-
-            with _state_lock:
-                current_proc = proc
-            started_at = time.monotonic()
-            mark_started(BOT_INDEX)
-            print(f"[supervisor] {bot_name} запущен (PID {proc.pid}) из {launch['workdir']}", flush=True)
-
-            try:
-                for line in iter(proc.stdout.readline, ""):
-                    line = line.rstrip("\n")
-                    print(f"[{bot_name}] {line}", flush=True)
-                    append_log(BOT_INDEX, "stdout", line)
-            except Exception as e:
-                print(f"[supervisor] ошибка чтения stdout: {e}", flush=True)
-
-            proc.wait()
-            with _state_lock:
-                current_proc = None
-
-            if _stop.is_set():
-                return
-
-            code = proc.returncode
-            uptime = time.monotonic() - (started_at or time.monotonic())
-
-            if code == 0:
-                print(f"[supervisor] {bot_name} завершился штатно", flush=True)
-                mark_clean_exit(BOT_INDEX)
-                return
-
-            if uptime >= RESTART_RESET_AFTER and restarts > 0:
-                print(f"[supervisor] uptime {uptime:.0f}s — сбрасываю счётчик", flush=True)
-                restarts = 0
-
-            if restarts >= MAX_RESTARTS:
-                print(f"[supervisor] лимит рестартов ({MAX_RESTARTS})", flush=True)
-                mark_permanently_failed(BOT_INDEX, code)
-                return
-
-            restarts += 1
-            print(f"[supervisor] {bot_name} упал (код {code}), "
-                  f"рестарт {restarts}/{MAX_RESTARTS}", flush=True)
-            mark_crashed(BOT_INDEX, code, will_restart=True)
-
-            if _stop.wait(timeout=SUPERVISOR_DELAY):
-                return
-    finally:
-        _supervisor_lock.release()
-
-
-def _restart_bot():
-    with _state_lock:
-        proc = current_proc
-    if proc is not None:
-        try:
-            proc.terminate()
-        except OSError:
-            pass
-
-
-# ============================================================
 # HTML
 # ============================================================
 def _read_prompt() -> str:
@@ -434,77 +415,6 @@ def _read_prompt() -> str:
         return PROMPT_FILE.read_text(encoding="utf-8")
     except FileNotFoundError:
         return ""
-
-
-def _module_button(row: dict) -> str:
-    active = row["active"]
-    label = row["name"]
-    key = row["key"]
-
-    if active:
-        style = ("background:var(--primary-color);color:white;border:none;"
-                 "cursor:default;opacity:0.9;")
-        onclick_attr = " disabled"
-        suffix = " ✓"
-    elif not row["present"]:
-        style = ("background:var(--white);color:var(--gray);"
-                 "border:1px solid var(--border-color);cursor:not-allowed;opacity:0.6;")
-        onclick_attr = " disabled title=\"Модуль ещё не синхронизирован\""
-        suffix = ""
-    else:
-        style = ("background:var(--white);color:var(--dark);"
-                 "border:1px solid var(--border-color);cursor:pointer;")
-        onclick_attr = (
-            " onclick=\"if(confirm('Переключить на " + key +
-            "? Процесс перезапустится.'))moduleSwitch('" + key + "')\""
-        )
-        suffix = ""
-
-    return (
-        '<button type="button"' + onclick_attr +
-        ' style="padding:10px 20px;border-radius:8px;font-weight:600;' + style + '">' +
-        html_escape.escape(label) + suffix + '</button>'
-    )
-
-
-def _module_table(rows: list[dict]) -> str:
-    if not rows:
-        return '<p style="color:var(--gray);font-size:0.9em;margin:0 0 12px;">В conf.yaml нет секции modules.</p>'
-    if len(rows) == 1 and "key" not in rows[0] and rows[0].get("error"):
-        return (
-            '<p style="color:var(--danger-color);font-size:0.9em;margin:0 0 12px;">'
-            + html_escape.escape(rows[0]["error"]) + "</p>"
-        )
-
-    tr = []
-    for row in rows:
-        state = []
-        if row["active"]:
-            state.append('<b style="color:var(--primary-color)">активен</b>')
-        if not row["present"]:
-            state.append("не синхронизирован")
-        elif row["kind"] == "git":
-            state.append("локальная копия есть")
-        if row["error"]:
-            state.append('<span style="color:var(--danger-color)">'
-                         + html_escape.escape(row["error"]) + "</span>")
-
-        tr.append(
-            "<tr>"
-            f'<td style="padding:8px 12px;border-bottom:1px solid var(--border-color);"><code>{html_escape.escape(row["key"])}</code></td>'
-            f'<td style="padding:8px 12px;border-bottom:1px solid var(--border-color);font-size:0.88em;color:var(--gray);word-break:break-all;">{html_escape.escape(row["source"])}</td>'
-            f'<td style="padding:8px 12px;border-bottom:1px solid var(--border-color);font-size:0.88em;">{", ".join(state) or "—"}</td>'
-            "</tr>"
-        )
-
-    return (
-        '<table style="width:100%;border-collapse:collapse;margin-bottom:16px;font-size:0.9em;">'
-        '<thead><tr style="text-align:left;color:var(--gray);font-size:0.85em;">'
-        '<th style="padding:8px 12px;">Ключ</th>'
-        '<th style="padding:8px 12px;">Источник</th>'
-        '<th style="padding:8px 12px;">Состояние</th>'
-        "</tr></thead><tbody>" + "".join(tr) + "</tbody></table>"
-    )
 
 
 def _build_admin_html() -> str:
@@ -517,7 +427,7 @@ def _build_admin_html() -> str:
         sections["prompt"] = False
     if not _has_perm("restart_bot") and not _has_perm("restart_all"):
         sections["controls"] = False
-    if not _has_perm("restart_all"):
+    if not _has_perm("toggle"):
         sections["module"] = False
 
     prompt_value = _read_prompt()
@@ -527,9 +437,9 @@ def _build_admin_html() -> str:
         else "— пусто, модуль использует встроенный дефолт —"
     )
 
-    active = _active_spec()
-    active_key = active.key if active else "—"
-    active_file = Path(active.entry or "").name if active else "—"
+    rows = _module_rows()
+    running = sum(1 for r in rows if r.get("state") == "running")
+    total = len([r for r in rows if "key" in r])
 
     role = _get_role() or "?"
     role_badge = f"""
@@ -537,8 +447,8 @@ def _build_admin_html() -> str:
                   margin-bottom:20px;font-size:0.9em;color:var(--gray);display:flex;
                   justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
         <span>Роль: <b style="color:var(--primary-color)">{html_escape.escape(role)}</b>
-              &nbsp;·&nbsp; Модуль: <b style="color:var(--primary-color)">{html_escape.escape(active_key)}</b>
-              &nbsp;·&nbsp; Точка входа: <code>{html_escape.escape(active_file)}</code>
+              &nbsp;·&nbsp; Модулей запущено:
+              <b style="color:var(--primary-color)">{running} / {total}</b>
         </span>
         <button type="button"
                 onclick="fetch('/logout',{{method:'POST'}}).then(()=>location.reload())"
@@ -553,7 +463,7 @@ def _build_admin_html() -> str:
         parts.append(f"""
         <h2 style="font-size:1.5em;margin-bottom:20px;font-weight:700;">{html_escape.escape(l['controls_heading'])}</h2>
         <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:30px;">
-          <button type="button" onclick="if(confirm('Перезапустить активный модуль?'))adminPost('/restart-bot')"
+          <button type="button" onclick="if(confirm('Перезапустить все модули? Панель продолжит работу.'))adminPost('/restart-bot')"
                   style="padding:10px 20px;border-radius:8px;border:none;background:var(--primary-color);color:white;cursor:pointer;font-weight:600;">
             {html_escape.escape(l['restart_bot'])}
           </button>
@@ -565,7 +475,6 @@ def _build_admin_html() -> str:
         """)
 
     if sections.get("module"):
-        rows = _module_rows()
         sync_button = ""
         if _has_perm("sync"):
             sync_button = f"""
@@ -616,6 +525,19 @@ async function adminPost(url){
   const r = await fetch(url, {method:"POST"});
   const j = await r.json().catch(()=>({}));
   alert(JSON.stringify(j));
+  location.reload();
+}
+async function moduleToggle(key, action){
+  const r = await fetch('/module/' + encodeURIComponent(key) + '/' + action, {method:'POST'});
+  const j = await r.json().catch(()=>({}));
+  if (!r.ok) { alert(JSON.stringify(j)); return; }
+  location.reload();
+}
+async function moduleRestart(key){
+  const r = await fetch('/module/' + encodeURIComponent(key) + '/restart', {method:'POST'});
+  const j = await r.json().catch(()=>({}));
+  if (!r.ok) { alert(JSON.stringify(j)); return; }
+  location.reload();
 }
 async function syncModules(){
   const r = await fetch('/sync-modules', {method: 'POST'});
@@ -634,22 +556,6 @@ async function syncModules(){
       location.reload();
     }
   }, 1500);
-}
-async function moduleSwitch(name){
-  const r = await fetch('/switch-module', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({module: name})
-  });
-  const j = await r.json().catch(()=>({}));
-  if (!r.ok) { alert(JSON.stringify(j)); return; }
-  document.body.innerHTML = '<div style="padding:60px;text-align:center;font-family:sans-serif;color:var(--dark)">⏳ Переключение на ' + name + '… страница обновится автоматически</div>';
-  const wait = setInterval(async () => {
-    try {
-      const h = await fetch('/health', {cache: 'no-store'});
-      if (h.ok) { clearInterval(wait); location.reload(); }
-    } catch (e) {}
-  }, 2000);
 }
 </script>"""
             + "</section>"
@@ -771,7 +677,7 @@ def _login_page(err: str = "") -> str:
 # ============================================================
 @app.route("/health")
 def health():
-    return jsonify({"status": "ok"})
+    return jsonify({"status": "ok", "modules": manager.running_keys()})
 
 
 @app.route("/")
@@ -828,8 +734,16 @@ def api_status_json():
 
     data = snapshot(admin=True, timezone=timezone, time_format=time_format)
     data["admin_available"] = False
-    data["poll_seconds"] = 10
+    data["poll_seconds"] = 5
     return jsonify(data)
+
+
+@app.route("/api/modules.json")
+def api_modules_json():
+    """Состояние модулей для автообновления страницы без перезагрузки."""
+    if not _has_perm("view"):
+        return jsonify({"error": "forbidden"}), 403
+    return jsonify({"modules": _module_rows()})
 
 
 @app.route("/prompt", methods=["POST"])
@@ -844,10 +758,16 @@ def save_prompt():
 
 @app.route("/restart-bot", methods=["POST"])
 def restart_bot_route():
+    """Перезапускает все включённые модули. Панель продолжает работу."""
     if not _has_perm("restart_bot"):
         return jsonify({"error": "forbidden"}), 403
-    _restart_bot()
-    return jsonify({"status": "restarting"})
+
+    def worker():
+        manager.stop_all()
+        manager.reconcile()
+
+    threading.Thread(target=worker, daemon=True).start()
+    return jsonify({"status": "restarting", "modules": manager.running_keys()})
 
 
 @app.route("/restart-all", methods=["POST"])
@@ -856,6 +776,73 @@ def restart_all_route():
         return jsonify({"error": "forbidden"}), 403
     threading.Timer(1.0, lambda: os._exit(0)).start()
     return jsonify({"status": "dying"})
+
+
+@app.route("/module/<key>/enable", methods=["POST"])
+def module_enable_route(key: str):
+    """Включает модуль на ходу: правка conf.yaml + запуск процесса."""
+    if not _has_perm("toggle"):
+        return jsonify({"error": "forbidden"}), 403
+
+    try:
+        specs = core_config.module_specs()
+    except core_config.ConfigError as e:
+        return jsonify({"error": str(e)}), 500
+
+    if key not in [spec.key for spec in specs]:
+        return jsonify({"error": f"unknown module: {key!r}"}), 404
+
+    enabled = [spec.key for spec in specs if spec.enabled or spec.key == key]
+    try:
+        core_config.save_enabled(enabled)
+    except (core_config.ConfigError, OSError) as e:
+        return jsonify({"error": f"не удалось записать conf.yaml: {e}"}), 500
+
+    spec = next(spec for spec in core_config.module_specs() if spec.key == key)
+    threading.Thread(target=manager.start_module, args=(spec,), daemon=True).start()
+    return jsonify({"status": "enabling", "module": key})
+
+
+@app.route("/module/<key>/disable", methods=["POST"])
+def module_disable_route(key: str):
+    """Выключает модуль на ходу: процесс гасится, остальные работают."""
+    if not _has_perm("toggle"):
+        return jsonify({"error": "forbidden"}), 403
+
+    try:
+        specs = core_config.module_specs()
+    except core_config.ConfigError as e:
+        return jsonify({"error": str(e)}), 500
+
+    if key not in [spec.key for spec in specs]:
+        return jsonify({"error": f"unknown module: {key!r}"}), 404
+
+    enabled = [spec.key for spec in specs if spec.enabled and spec.key != key]
+    try:
+        core_config.save_enabled(enabled)
+    except (core_config.ConfigError, OSError) as e:
+        return jsonify({"error": f"не удалось записать conf.yaml: {e}"}), 500
+
+    threading.Thread(target=manager.stop_module, args=(key,), daemon=True).start()
+    return jsonify({"status": "disabling", "module": key})
+
+
+@app.route("/module/<key>/restart", methods=["POST"])
+def module_restart_route(key: str):
+    """Горячий перезапуск одного модуля: панель и соседи не трогаются."""
+    if not _has_perm("restart_bot"):
+        return jsonify({"error": "forbidden"}), 403
+
+    try:
+        specs = core_config.module_specs()
+    except core_config.ConfigError as e:
+        return jsonify({"error": str(e)}), 500
+
+    if key not in [spec.key for spec in specs]:
+        return jsonify({"error": f"unknown module: {key!r}"}), 404
+
+    threading.Thread(target=manager.restart_module, args=(key,), daemon=True).start()
+    return jsonify({"status": "restarting", "module": key})
 
 
 @app.route("/sync-modules", methods=["POST"])
@@ -914,87 +901,61 @@ def sync_status_route():
         return jsonify(dict(_sync_state))
 
 
-@app.route("/switch-module", methods=["POST"])
-def switch_module_route():
-    if not _has_perm("restart_all"):
-        return jsonify({"error": "forbidden"}), 403
-
-    data = request.get_json(silent=True) or request.form
-    module = str((data or {}).get("module") or "").strip().lower()
-
-    try:
-        specs = core_config.module_specs()
-    except core_config.ConfigError as e:
-        return jsonify({"error": str(e)}), 500
-
-    keys = [spec.key for spec in specs]
-    if module not in keys:
-        return jsonify({"error": f"unknown module: {module!r}", "allowed": keys}), 400
-
-    target = next(spec for spec in specs if spec.key == module)
-    try:
-        core_modules.find_entry(target)
-    except core_modules.ModuleError as e:
-        return jsonify({"error": str(e), "hint": "Нажми «Синхронизировать» после добавления в conf.yaml"}), 400
-
-    current = core_config.active_module_key() or (keys[0] if keys else None)
-    if module == current:
-        return jsonify({"status": "already_active", "module": module})
-
-    try:
-        core_config.write_active_module(module)
-    except OSError as e:
-        return jsonify({"error": f"can't write {RUNTIME_MODULE_FILE}: {e}"}), 500
-
-    print(f"[main] switch-module: {current} → {module}, рестарт", flush=True)
-    threading.Timer(1.0, lambda: os._exit(0)).start()
-    return jsonify({"status": "switching", "from": current, "to": module})
-
-
 # ============================================================
 # ЗАПУСК
 # ============================================================
 def _shutdown(signum, frame):
     print(f"[main] сигнал {signum}, останавливаюсь", flush=True)
     _stop.set()
-    with _state_lock:
-        proc = current_proc
-    if proc is not None:
-        try:
-            proc.terminate()
-        except OSError:
-            pass
+    manager.stop_all(timeout=3.0)
     sys.exit(0)
+
+
+def _registry_init(specs: list) -> None:
+    """Регистрирует объявленные модули в status_registry по порядку."""
+    configs, names = [], []
+    for spec in specs:
+        configs.append({"file": None, "module": spec.key, "args": [], "env": {}, "status": None})
+        names.append(spec.name or spec.key)
+    if not configs:
+        return
+    for index, spec in enumerate(specs):
+        _index_cache[spec.key] = index
+    registry_reset(
+        configs,
+        display_names=names,
+        track_web_server=False,
+        bot_status=[True] * len(configs),
+    )
+    for index, spec in enumerate(specs):
+        update_service_override(spec.key, spec.name or spec.key, spec.description or "")
 
 
 if __name__ == "__main__":
     signal.signal(signal.SIGINT, _shutdown)
     signal.signal(signal.SIGTERM, _shutdown)
 
-    active = _active_spec()
-    if active is not None:
-        print(f"[main] активный модуль: {active.key} ({active.location})", flush=True)
-        display = active.name or active.key
+    try:
+        specs = core_config.module_specs()
+    except core_config.ConfigError as e:
+        print(f"[main] conf.yaml: {e}", flush=True)
+        specs = []
+
+    if specs:
+        print(f"[main] объявлено модулей: {len(specs)} "
+              f"(включено {len([s for s in specs if s.enabled])})", flush=True)
+        _registry_init(specs)
     else:
         print("[main] в conf.yaml нет объявленных модулей", flush=True)
-        display = "module"
 
-    registry_reset(
-        [{"file": None, "module": display, "args": [], "env": {}, "status": None}],
-        display_names=[display],
-        track_web_server=False,
-        bot_status=[True],
-    )
-    update_service_override(display, display, "")
-
-    # Синхронизация и запуск — в фоне: веб-панель должна подняться сразу,
-    # даже если git-клон занимает десятки секунд.
-    threading.Thread(target=_supervise, daemon=True).start()
     threading.Thread(target=_self_ping, daemon=True).start()
+
+    # Менеджер сам поднимает включённые модули и следит за conf.yaml.
+    manager.start_reconciler()
 
     if waitress_serve is not None:
         print(f"[main] waitress на порту {PORT}", flush=True)
-        waitress_serve(app, host=HOST, port=PORT, threads=4)
+        waitress_serve(app, host=HOST, port=PORT, threads=8)
     else:
         print(f"[main] flask dev-server на порту {PORT}", flush=True)
         app.run(host=HOST, port=PORT, threaded=True)
