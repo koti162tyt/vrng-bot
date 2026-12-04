@@ -1,13 +1,14 @@
 """
-Админка Кати. Одна страница / со статусом (ассеты StayPresent) + управление.
-Супервизор l6.py / l6_tg.py пишет в status_registry.
-Активный модуль: active_module.txt > env ACTIVE_MODULE > conf.yaml > discord.
-UI (title/theme/accent/секции/тексты/футер) читается из conf.yaml на каждый запрос.
-Роли — из env-переменных ADMIN_TOKEN_OWNER/ADMIN_TOKEN_ADMIN/ADMIN_TOKEN_JUNIOR.
+Панель раннера. Одна страница / со статусом сервиса и управлением.
+
+Модули объявляются ТОЛЬКО в conf.yaml (git-ссылки). Панель их не добавляет:
+она синхронизирует объявленные репозитории, показывает состояние и
+переключает активный модуль.
+
+Активный модуль: active_module.txt > conf.yaml > первый объявленный.
+Роли панели — env ADMIN_TOKEN_OWNER / ADMIN_TOKEN_ADMIN / ADMIN_TOKEN_JUNIOR.
 """
 
-import urllib.request
-import urllib.error
 import html as html_escape
 import os
 import signal
@@ -15,20 +16,25 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 import yaml
 from flask import Flask, Response, jsonify, request
 
+from core import config as core_config
+from core import modules as core_modules
+
 from status_registry import (
-    reset as registry_reset,
-    mark_started,
+    append_log,
     mark_clean_exit,
     mark_crashed,
     mark_permanently_failed,
-    append_log,
-    update_service_override,
+    mark_started,
+    reset as registry_reset,
     snapshot,
+    update_service_override,
 )
 from status_assets import STATUS_CSS, STATUS_HTML_TEMPLATE, STATUS_JS
 
@@ -41,52 +47,29 @@ except ImportError:
 # ============================================================
 # НАСТРОЙКИ
 # ============================================================
-PORT = int(os.getenv("PORT", 8080))
-PROMPT_FILE = Path("system_prompt.txt")
-CONF_FILE = Path("conf.yaml")
-RUNTIME_MODULE_FILE = Path("active_module.txt")   # пишется админкой
+CONF_FILE = core_config.CONF_FILE
+PROMPT_FILE = core_config.ROOT / "system_prompt.txt"
+RUNTIME_MODULE_FILE = core_config.ROOT / "active_module.txt"
 
-MODULE_FILES = {
-    "discord":  ("l6.py",    "kate-bot (discord)",  "Discord-бот Катя"),
-    "telegram": ("l6_tg.py", "kate-bot (telegram)", "Telegram-бот Катя"),
-}
+SERVER = core_config.server_config()
+PORT = SERVER["port"]
+HOST = SERVER["host"]
+SELF_URL = SERVER["self_url"]
+PING_INTERVAL = SERVER["self_ping_seconds"]
 
-
-def _resolve_active_module() -> str:
-    """Приоритет: runtime-файл > env ACTIVE_MODULE > conf.yaml > 'discord'."""
-    try:
-        name = RUNTIME_MODULE_FILE.read_text(encoding="utf-8").strip().lower()
-        if name in MODULE_FILES:
-            return name
-    except FileNotFoundError:
-        pass
-
-    env = (os.getenv("ACTIVE_MODULE") or "").strip().lower()
-    if env in MODULE_FILES:
-        return env
-
-    try:
-        with CONF_FILE.open("r", encoding="utf-8") as f:
-            cfg = yaml.safe_load(f) or {}
-        name = str(cfg.get("active_module") or "").strip().lower()
-        if name in MODULE_FILES:
-            return name
-    except (FileNotFoundError, yaml.YAMLError):
-        pass
-
-    return "discord"
-
-
-ACTIVE_MODULE = _resolve_active_module()
-BOT_FILE, BOT_NAME, BOT_DESCRIPTION = MODULE_FILES[ACTIVE_MODULE]
+SUPERVISOR = core_config.supervisor_config()
+SUPERVISOR_DELAY = SUPERVISOR["delay"]
+MAX_RESTARTS = SUPERVISOR["max_restarts"]
+RESTART_RESET_AFTER = SUPERVISOR["reset_after"]
 
 BOT_INDEX = 0
-SUPERVISOR_DELAY = 3.0
-MAX_RESTARTS = 5
-RESTART_RESET_AFTER = 60.0
 
-SELF_URL = os.getenv("RENDER_EXTERNAL_URL") or os.getenv("SELF_URL")
-PING_INTERVAL = 600  # 10 минут
+# Кириллица в логах не должна зависеть от кодовой страницы консоли.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
 
 app = Flask(__name__)
 
@@ -95,13 +78,23 @@ current_proc = None
 _stop = threading.Event()
 _supervisor_lock = threading.Lock()
 
+_sync_lock = threading.Lock()
+_sync_state = {
+    "running": False,
+    "started": None,
+    "finished": None,
+    "seconds": None,
+    "results": [],
+    "error": None,
+}
+
 
 # ============================================================
 # РОЛИ И ПРАВА (из env)
 # ============================================================
 ROLE_PERMISSIONS = {
-    "owner": frozenset({"view", "prompt", "restart_bot", "restart_all"}),
-    "admin": frozenset({"view", "prompt", "restart_bot"}),
+    "owner": frozenset({"view", "prompt", "restart_bot", "restart_all", "sync"}),
+    "admin": frozenset({"view", "prompt", "restart_bot", "sync"}),
     "junior": frozenset({"view"}),
 }
 
@@ -144,8 +137,8 @@ def _has_perm(perm: str) -> bool:
 # UI-КОНФИГ ИЗ YAML
 # ============================================================
 UI_DEFAULTS = {
-    "title": "Катя — админка",
-    "subtitle": "Real-time system status and incident reports",
+    "title": "Панель управления",
+    "subtitle": "Статус сервиса и управление модулями",
     "theme": "dark",
     "accent_color": "#f63b3b",
     "sections": {
@@ -157,16 +150,15 @@ UI_DEFAULTS = {
     },
     "labels": {
         "controls_heading": "⚙️ Управление",
-        "restart_bot": "🔄 Перезапустить бота",
+        "restart_bot": "🔄 Перезапустить модуль",
         "hard_restart": "☠️ Жёсткий рестарт",
-        "module_heading": "🎛️ Активный модуль",
-        "module_discord": "💬 Discord",
-        "module_telegram": "📨 Telegram",
-        "module_hint": "Переключение перезапустит процесс — Render поднимет заново с новым модулем.",
+        "module_heading": "🎛️ Модули",
+        "module_sync": "🔄 Синхронизировать",
+        "module_hint": "Список берётся из conf.yaml. Чтобы добавить модуль, впиши его git-ссылку в modules.",
         "prompt_heading": "📝 Системный промпт",
         "save_prompt": "💾 Сохранить промпт",
         "prompt_hint": "Файл: system_prompt.txt. Изменения применяются со следующего сообщения.",
-        "login_heading": "🧹 Катя — админка",
+        "login_heading": "🧹 Панель управления",
         "login_hint": "Введи токен доступа",
         "login_button": "Войти",
     },
@@ -243,10 +235,60 @@ def _hex_shift(hex_color: str, delta: int) -> str:
 
 
 # ============================================================
+# МОДУЛИ
+# ============================================================
+def _active_spec():
+    try:
+        return core_modules.resolve_active()
+    except (core_config.ConfigError, core_modules.ModuleError) as e:
+        print(f"[modules] активный модуль: {e}", flush=True)
+        return None
+
+
+def _module_rows() -> list[dict]:
+    """Состояние каждого объявленного модуля для панели."""
+    try:
+        specs = core_config.module_specs()
+    except core_config.ConfigError as e:
+        return [{"error": str(e)}]
+
+    active = None
+    try:
+        active = core_config.active_module_key()
+    except core_config.ConfigError:
+        pass
+
+    rows = []
+    for spec in specs:
+        directory = core_modules.module_dir(spec)
+        row = {
+            "key": spec.key,
+            "source": spec.location,
+            "kind": "git" if spec.is_git else "path",
+            "present": directory.is_dir(),
+            "active": spec.key == active or (active is None and spec is specs[0]),
+            "entry": None,
+            "name": spec.name or spec.key,
+            "error": None,
+            "cloned": (directory / ".git").is_dir(),
+        }
+        if row["present"]:
+            try:
+                entry, manifest = core_modules.find_entry(spec)
+                row["entry"] = Path(entry).name
+                if not spec.name and isinstance(manifest.get("name"), str):
+                    row["name"] = manifest["name"] or spec.key
+            except core_modules.ModuleError as e:
+                row["error"] = str(e)
+        rows.append(row)
+    return rows
+
+
+# ============================================================
 # SELF-PING
 # ============================================================
 def _self_ping():
-    if not SELF_URL:
+    if not SELF_URL or PING_INTERVAL <= 0:
         print("[ping] RENDER_EXTERNAL_URL/SELF_URL не задан — self-ping выключен", flush=True)
         return
 
@@ -257,7 +299,7 @@ def _self_ping():
         if _stop.wait(timeout=PING_INTERVAL):
             return
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "kate-self-ping"})
+            req = urllib.request.Request(url, headers={"User-Agent": "runner-self-ping"})
             with urllib.request.urlopen(req, timeout=15) as resp:
                 print(f"[ping] {url} → {resp.status}", flush=True)
         except urllib.error.HTTPError as e:
@@ -277,20 +319,51 @@ def _supervise():
         return
 
     try:
+        spec = _active_spec()
+        if spec is None:
+            print("[supervisor] активного модуля нет — нечего запускать", flush=True)
+            return
+
+        # Первичная синхронизация объявленного модуля: клон или обновление.
+        try:
+            report = core_modules.sync(spec)
+            if report.get("error"):
+                print(f"[supervisor] синхронизация {spec.key}: {report['error']}", flush=True)
+            elif report.get("action"):
+                print(f"[supervisor] синхронизация {spec.key}: {report['action']}", flush=True)
+        except core_modules.ModuleError as e:
+            print(f"[supervisor] синхронизация {spec.key}: {e}", flush=True)
+
+        try:
+            launch = core_modules.launch_spec(spec)
+        except core_modules.ModuleError as e:
+            print(f"[supervisor] модуль не готов: {e}", flush=True)
+            mark_permanently_failed(BOT_INDEX, None)
+            return
+
+        bot_file = launch["entry"]
+        bot_name = launch["name"]
+
         restarts = 0
         started_at = None
 
         while not _stop.is_set():
+            env = dict(os.environ)
+            env.update(launch["env"])
             try:
                 proc = subprocess.Popen(
-                    [sys.executable, BOT_FILE],
+                    [sys.executable, "-u", bot_file],
+                    cwd=launch["workdir"],
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     bufsize=1,
+                    env=env,
                 )
             except OSError as e:
-                print(f"[supervisor] не смог запустить {BOT_FILE}: {e}", flush=True)
+                print(f"[supervisor] не смог запустить {bot_file}: {e}", flush=True)
                 mark_permanently_failed(BOT_INDEX, 1)
                 return
 
@@ -298,12 +371,12 @@ def _supervise():
                 current_proc = proc
             started_at = time.monotonic()
             mark_started(BOT_INDEX)
-            print(f"[supervisor] {BOT_FILE} запущен (PID {proc.pid})", flush=True)
+            print(f"[supervisor] {bot_name} запущен (PID {proc.pid}) из {launch['workdir']}", flush=True)
 
             try:
                 for line in iter(proc.stdout.readline, ""):
                     line = line.rstrip("\n")
-                    print(f"[{BOT_FILE}] {line}", flush=True)
+                    print(f"[{bot_name}] {line}", flush=True)
                     append_log(BOT_INDEX, "stdout", line)
             except Exception as e:
                 print(f"[supervisor] ошибка чтения stdout: {e}", flush=True)
@@ -319,7 +392,7 @@ def _supervise():
             uptime = time.monotonic() - (started_at or time.monotonic())
 
             if code == 0:
-                print(f"[supervisor] {BOT_FILE} завершился штатно", flush=True)
+                print(f"[supervisor] {bot_name} завершился штатно", flush=True)
                 mark_clean_exit(BOT_INDEX)
                 return
 
@@ -333,7 +406,7 @@ def _supervise():
                 return
 
             restarts += 1
-            print(f"[supervisor] {BOT_FILE} упал (код {code}), "
+            print(f"[supervisor] {bot_name} упал (код {code}), "
                   f"рестарт {restarts}/{MAX_RESTARTS}", flush=True)
             mark_crashed(BOT_INDEX, code, will_restart=True)
 
@@ -363,25 +436,74 @@ def _read_prompt() -> str:
         return ""
 
 
-def _module_button(module_key: str, label: str) -> str:
-    active = module_key == ACTIVE_MODULE
+def _module_button(row: dict) -> str:
+    active = row["active"]
+    label = row["name"]
+    key = row["key"]
+
     if active:
         style = ("background:var(--primary-color);color:white;border:none;"
                  "cursor:default;opacity:0.9;")
         onclick_attr = " disabled"
         suffix = " ✓"
+    elif not row["present"]:
+        style = ("background:var(--white);color:var(--gray);"
+                 "border:1px solid var(--border-color);cursor:not-allowed;opacity:0.6;")
+        onclick_attr = " disabled title=\"Модуль ещё не синхронизирован\""
+        suffix = ""
     else:
         style = ("background:var(--white);color:var(--dark);"
                  "border:1px solid var(--border-color);cursor:pointer;")
         onclick_attr = (
-            " onclick=\"if(confirm('Переключить на " + module_key +
-            "? Процесс перезапустится.'))moduleSwitch('" + module_key + "')\""
+            " onclick=\"if(confirm('Переключить на " + key +
+            "? Процесс перезапустится.'))moduleSwitch('" + key + "')\""
         )
         suffix = ""
+
     return (
         '<button type="button"' + onclick_attr +
         ' style="padding:10px 20px;border-radius:8px;font-weight:600;' + style + '">' +
         html_escape.escape(label) + suffix + '</button>'
+    )
+
+
+def _module_table(rows: list[dict]) -> str:
+    if not rows:
+        return '<p style="color:var(--gray);font-size:0.9em;margin:0 0 12px;">В conf.yaml нет секции modules.</p>'
+    if len(rows) == 1 and "key" not in rows[0] and rows[0].get("error"):
+        return (
+            '<p style="color:var(--danger-color);font-size:0.9em;margin:0 0 12px;">'
+            + html_escape.escape(rows[0]["error"]) + "</p>"
+        )
+
+    tr = []
+    for row in rows:
+        state = []
+        if row["active"]:
+            state.append('<b style="color:var(--primary-color)">активен</b>')
+        if not row["present"]:
+            state.append("не синхронизирован")
+        elif row["kind"] == "git":
+            state.append("локальная копия есть")
+        if row["error"]:
+            state.append('<span style="color:var(--danger-color)">'
+                         + html_escape.escape(row["error"]) + "</span>")
+
+        tr.append(
+            "<tr>"
+            f'<td style="padding:8px 12px;border-bottom:1px solid var(--border-color);"><code>{html_escape.escape(row["key"])}</code></td>'
+            f'<td style="padding:8px 12px;border-bottom:1px solid var(--border-color);font-size:0.88em;color:var(--gray);word-break:break-all;">{html_escape.escape(row["source"])}</td>'
+            f'<td style="padding:8px 12px;border-bottom:1px solid var(--border-color);font-size:0.88em;">{", ".join(state) or "—"}</td>'
+            "</tr>"
+        )
+
+    return (
+        '<table style="width:100%;border-collapse:collapse;margin-bottom:16px;font-size:0.9em;">'
+        '<thead><tr style="text-align:left;color:var(--gray);font-size:0.85em;">'
+        '<th style="padding:8px 12px;">Ключ</th>'
+        '<th style="padding:8px 12px;">Источник</th>'
+        '<th style="padding:8px 12px;">Состояние</th>'
+        "</tr></thead><tbody>" + "".join(tr) + "</tbody></table>"
     )
 
 
@@ -402,8 +524,12 @@ def _build_admin_html() -> str:
     prompt_escaped = (
         html_escape.escape(prompt_value)
         if prompt_value
-        else "— пусто, бот использует встроенный дефолт —"
+        else "— пусто, модуль использует встроенный дефолт —"
     )
+
+    active = _active_spec()
+    active_key = active.key if active else "—"
+    active_file = Path(active.entry or "").name if active else "—"
 
     role = _get_role() or "?"
     role_badge = f"""
@@ -411,8 +537,8 @@ def _build_admin_html() -> str:
                   margin-bottom:20px;font-size:0.9em;color:var(--gray);display:flex;
                   justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
         <span>Роль: <b style="color:var(--primary-color)">{html_escape.escape(role)}</b>
-              &nbsp;·&nbsp; Модуль: <b style="color:var(--primary-color)">{html_escape.escape(ACTIVE_MODULE)}</b>
-              &nbsp;·&nbsp; Файл: <code>{html_escape.escape(BOT_FILE)}</code>
+              &nbsp;·&nbsp; Модуль: <b style="color:var(--primary-color)">{html_escape.escape(active_key)}</b>
+              &nbsp;·&nbsp; Точка входа: <code>{html_escape.escape(active_file)}</code>
         </span>
         <button type="button"
                 onclick="fetch('/logout',{{method:'POST'}}).then(()=>location.reload())"
@@ -427,11 +553,11 @@ def _build_admin_html() -> str:
         parts.append(f"""
         <h2 style="font-size:1.5em;margin-bottom:20px;font-weight:700;">{html_escape.escape(l['controls_heading'])}</h2>
         <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:30px;">
-          <button type="button" onclick="if(confirm('Перезапустить {BOT_FILE}?'))adminPost('/restart-bot')"
+          <button type="button" onclick="if(confirm('Перезапустить активный модуль?'))adminPost('/restart-bot')"
                   style="padding:10px 20px;border-radius:8px;border:none;background:var(--primary-color);color:white;cursor:pointer;font-weight:600;">
             {html_escape.escape(l['restart_bot'])}
           </button>
-          <button type="button" onclick="if(confirm('Жёсткий рестарт? Render поднимет заново.'))adminPost('/restart-all')"
+          <button type="button" onclick="if(confirm('Жёсткий рестарт? Процесс панели завершится, хостинг поднимет заново.'))adminPost('/restart-all')"
                   style="padding:10px 20px;border-radius:8px;border:none;background:var(--danger-color);color:white;cursor:pointer;font-weight:600;">
             {html_escape.escape(l['hard_restart'])}
           </button>
@@ -439,14 +565,22 @@ def _build_admin_html() -> str:
         """)
 
     if sections.get("module"):
+        rows = _module_rows()
+        sync_button = ""
+        if _has_perm("sync"):
+            sync_button = f"""
+          <button type="button" onclick="syncModules()"
+                  style="padding:10px 20px;border-radius:8px;border:1px solid var(--border-color);background:var(--white);color:var(--dark);cursor:pointer;font-weight:600;">
+            {html_escape.escape(l.get('module_sync', '🔄 Синхронизировать'))}
+          </button>"""
         parts.append(f"""
         <h2 style="font-size:1.2em;margin:30px 0 12px;font-weight:700;">
           {html_escape.escape(l['module_heading'])}
         </h2>
-        <div style="display:flex;gap:10px;flex-wrap:wrap;">
-          {_module_button('discord', l['module_discord'])}
-          {_module_button('telegram', l['module_telegram'])}
+        <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px;">
+          {''.join(_module_button(row) for row in rows if 'key' in row)}{sync_button}
         </div>
+        {_module_table(rows)}
         <p style="color:var(--gray);font-size:0.85em;margin-top:8px;">
           {html_escape.escape(l['module_hint'])}
         </p>
@@ -482,6 +616,24 @@ async function adminPost(url){
   const r = await fetch(url, {method:"POST"});
   const j = await r.json().catch(()=>({}));
   alert(JSON.stringify(j));
+}
+async function syncModules(){
+  const r = await fetch('/sync-modules', {method: 'POST'});
+  const j = await r.json().catch(()=>({}));
+  if (r.status === 409) { alert('Синхронизация уже идёт'); return; }
+  if (!r.ok) { alert(JSON.stringify(j)); return; }
+  const btn = event && event.target;
+  if (btn) { btn.disabled = true; btn.textContent = '⏳ Синхронизация…'; }
+  const wait = setInterval(async () => {
+    const s = await fetch('/sync-status', {cache:'no-store'}).then(x=>x.json()).catch(()=>null);
+    if (!s) return;
+    if (!s.running) {
+      clearInterval(wait);
+      const errs = (s.results || []).filter(m => m.error);
+      if (errs.length) alert('Ошибки синхронизации:\\n' + errs.map(e => e.key + ': ' + e.error).join('\\n'));
+      location.reload();
+    }
+  }, 1500);
 }
 async function moduleSwitch(name){
   const r = await fetch('/switch-module', {
@@ -695,7 +847,7 @@ def restart_bot_route():
     if not _has_perm("restart_bot"):
         return jsonify({"error": "forbidden"}), 403
     _restart_bot()
-    return jsonify({"status": "restarting " + BOT_FILE})
+    return jsonify({"status": "restarting"})
 
 
 @app.route("/restart-all", methods=["POST"])
@@ -706,6 +858,62 @@ def restart_all_route():
     return jsonify({"status": "dying"})
 
 
+@app.route("/sync-modules", methods=["POST"])
+def sync_modules_route():
+    """Клонирует/обновляет репозитории из conf.yaml в фоне.
+
+    git может отвечать десятки секунд, поэтому HTTP-ответ отдаётся сразу:
+    панель не должна держать запрос открытым. Состояние — в /sync-status.
+    """
+    if not _has_perm("sync"):
+        return jsonify({"error": "forbidden"}), 403
+
+    try:
+        specs = core_config.module_specs()
+    except core_config.ConfigError as e:
+        return jsonify({"error": str(e)}), 500
+
+    with _sync_lock:
+        if _sync_state["running"]:
+            return jsonify({"status": "busy", **_sync_state}), 409
+        _sync_state.update(
+            running=True, started=time.time(), finished=None,
+            seconds=None, results=[], error=None,
+        )
+        keys = [spec.key for spec in specs]
+
+    def worker(items):
+        results = []
+        started = time.monotonic()
+        for spec in items:
+            item_started = time.monotonic()
+            try:
+                result = core_modules.sync(spec)
+            except core_modules.ModuleError as e:
+                result = {"key": spec.key, "error": str(e)}
+            result["seconds"] = round(time.monotonic() - item_started, 2)
+            results.append(result)
+            print(f"[main] sync {spec.key}: {result.get('action') or result.get('error')}", flush=True)
+        with _sync_lock:
+            _sync_state.update(
+                running=False,
+                finished=time.time(),
+                seconds=round(time.monotonic() - started, 2),
+                results=results,
+            )
+
+    threading.Thread(target=worker, args=(list(specs),), daemon=True).start()
+    return jsonify({"status": "started", "modules": keys}), 202
+
+
+@app.route("/sync-status")
+def sync_status_route():
+    if not _has_perm("view"):
+        return jsonify({"error": "forbidden"}), 403
+    with _sync_lock:
+        return jsonify(dict(_sync_state))
+
+
 @app.route("/switch-module", methods=["POST"])
 def switch_module_route():
     if not _has_perm("restart_all"):
@@ -714,23 +922,33 @@ def switch_module_route():
     data = request.get_json(silent=True) or request.form
     module = str((data or {}).get("module") or "").strip().lower()
 
-    if module not in MODULE_FILES:
-        return jsonify({
-            "error": f"unknown module: {module!r}",
-            "allowed": list(MODULE_FILES.keys()),
-        }), 400
+    try:
+        specs = core_config.module_specs()
+    except core_config.ConfigError as e:
+        return jsonify({"error": str(e)}), 500
 
-    if module == ACTIVE_MODULE:
+    keys = [spec.key for spec in specs]
+    if module not in keys:
+        return jsonify({"error": f"unknown module: {module!r}", "allowed": keys}), 400
+
+    target = next(spec for spec in specs if spec.key == module)
+    try:
+        core_modules.find_entry(target)
+    except core_modules.ModuleError as e:
+        return jsonify({"error": str(e), "hint": "Нажми «Синхронизировать» после добавления в conf.yaml"}), 400
+
+    current = core_config.active_module_key() or (keys[0] if keys else None)
+    if module == current:
         return jsonify({"status": "already_active", "module": module})
 
     try:
-        RUNTIME_MODULE_FILE.write_text(module + "\n", encoding="utf-8")
+        core_config.write_active_module(module)
     except OSError as e:
         return jsonify({"error": f"can't write {RUNTIME_MODULE_FILE}: {e}"}), 500
 
-    print(f"[main] switch-module: {ACTIVE_MODULE} → {module}, рестарт", flush=True)
+    print(f"[main] switch-module: {current} → {module}, рестарт", flush=True)
     threading.Timer(1.0, lambda: os._exit(0)).start()
-    return jsonify({"status": "switching", "from": ACTIVE_MODULE, "to": module})
+    return jsonify({"status": "switching", "from": current, "to": module})
 
 
 # ============================================================
@@ -753,22 +971,30 @@ if __name__ == "__main__":
     signal.signal(signal.SIGINT, _shutdown)
     signal.signal(signal.SIGTERM, _shutdown)
 
-    print(f"[main] активный модуль: {ACTIVE_MODULE} → {BOT_FILE}", flush=True)
+    active = _active_spec()
+    if active is not None:
+        print(f"[main] активный модуль: {active.key} ({active.location})", flush=True)
+        display = active.name or active.key
+    else:
+        print("[main] в conf.yaml нет объявленных модулей", flush=True)
+        display = "module"
 
     registry_reset(
-        [{"file": BOT_FILE, "module": None, "args": [], "env": {}, "status": None}],
-        display_names=[BOT_NAME],
+        [{"file": None, "module": display, "args": [], "env": {}, "status": None}],
+        display_names=[display],
         track_web_server=False,
         bot_status=[True],
     )
-    update_service_override(BOT_FILE, BOT_NAME, BOT_DESCRIPTION)
+    update_service_override(display, display, "")
 
+    # Синхронизация и запуск — в фоне: веб-панель должна подняться сразу,
+    # даже если git-клон занимает десятки секунд.
     threading.Thread(target=_supervise, daemon=True).start()
     threading.Thread(target=_self_ping, daemon=True).start()
 
     if waitress_serve is not None:
         print(f"[main] waitress на порту {PORT}", flush=True)
-        waitress_serve(app, host="0.0.0.0", port=PORT, threads=4)
+        waitress_serve(app, host=HOST, port=PORT, threads=4)
     else:
         print(f"[main] flask dev-server на порту {PORT}", flush=True)
-        app.run(host="0.0.0.0", port=PORT, threaded=True)
+        app.run(host=HOST, port=PORT, threaded=True)

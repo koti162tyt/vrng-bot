@@ -1,0 +1,270 @@
+"""
+Конфигурация раннера.
+
+В conf.yaml лежит всё изменяемое: бренд панели, список модулей (git-ссылки)
+и настройки супервизора. Файл кэшируется по mtime, поэтому правки применяются
+без перезапуска панели.
+
+Модуль объявляется в conf.yaml, а не в панели:
+    modules:
+      - key: my-bot
+        repo: https://github.com/user/my-bot.git
+        entry: bot.py          # необязательно, если есть module.yaml в репозитории
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+CONF_FILE = Path(os.getenv("BOT_CONF_FILE") or (ROOT / "conf.yaml"))
+MODULES_DIR = Path(os.getenv("BOT_MODULES_DIR") or (ROOT / "modules"))
+
+KEY_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+
+DEFAULT_BRAND = {
+    "title": "Панель управления",
+    "subtitle": "Статус сервиса и управление модулями",
+}
+
+DEFAULT_SUPERVISOR = {
+    "delay": 3.0,
+    "max_restarts": 5,
+    "reset_after": 60.0,
+}
+
+_cache: dict[str, Any] = {"stamp": None, "conf": {}}
+
+
+class ConfigError(RuntimeError):
+    """Конфиг прочитан, но содержит недопустимое значение."""
+
+
+def _stamp(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
+def load_conf() -> dict:
+    """conf.yaml как словарь. Отсутствующий файл — пустой словарь."""
+    stamp = _stamp(CONF_FILE)
+    if stamp is not None and _cache["stamp"] == stamp:
+        return _cache["conf"]
+
+    conf: dict = {}
+    try:
+        with CONF_FILE.open("r", encoding="utf-8") as f:
+            loaded = yaml.safe_load(f)
+        if isinstance(loaded, dict):
+            conf = loaded
+        elif loaded is not None:
+            raise ConfigError(
+                f"{CONF_FILE.name}: ожидался словарь, получено {type(loaded).__name__}"
+            )
+    except FileNotFoundError:
+        conf = {}
+    except yaml.YAMLError as e:
+        raise ConfigError(f"{CONF_FILE.name}: некорректный YAML — {e}") from e
+
+    _cache["stamp"] = stamp
+    _cache["conf"] = conf
+    return conf
+
+
+def brand() -> dict:
+    cfg = load_conf().get("brand") or {}
+    if not isinstance(cfg, dict):
+        return dict(DEFAULT_BRAND)
+    result = dict(DEFAULT_BRAND)
+    for key in ("title", "subtitle"):
+        value = cfg.get(key)
+        if isinstance(value, str) and value.strip():
+            result[key] = value.strip()
+    return result
+
+
+def _positive_float(value: Any, fallback: float) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return fallback
+    return number if number > 0 else fallback
+
+
+def supervisor_config() -> dict:
+    cfg = load_conf().get("supervisor") or {}
+    if not isinstance(cfg, dict):
+        cfg = {}
+    max_restarts = cfg.get("max_restarts", DEFAULT_SUPERVISOR["max_restarts"])
+    try:
+        max_restarts = int(max_restarts)
+    except (TypeError, ValueError):
+        max_restarts = DEFAULT_SUPERVISOR["max_restarts"]
+    if max_restarts < 0:
+        max_restarts = DEFAULT_SUPERVISOR["max_restarts"]
+
+    return {
+        "delay": _positive_float(cfg.get("delay"), DEFAULT_SUPERVISOR["delay"]),
+        "max_restarts": max_restarts,
+        "reset_after": _positive_float(
+            cfg.get("reset_after"), DEFAULT_SUPERVISOR["reset_after"]
+        ),
+    }
+
+
+def server_config() -> dict:
+    cfg = load_conf().get("server") or {}
+    if not isinstance(cfg, dict):
+        cfg = {}
+
+    port = os.getenv("PORT") or cfg.get("port") or 8080
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        port = 8080
+
+    ping = cfg.get("self_ping_seconds", 600)
+    try:
+        ping = int(ping)
+    except (TypeError, ValueError):
+        ping = 600
+
+    return {
+        "port": port,
+        # Render подставляет свой публичный адрес; SELF_URL — для остальных хостингов.
+        "self_url": (os.getenv("RENDER_EXTERNAL_URL") or os.getenv("SELF_URL") or "").strip()
+        or None,
+        "self_ping_seconds": ping if ping > 0 else 0,
+        "host": str(cfg.get("host") or "0.0.0.0"),
+    }
+
+
+# ============================================================
+# МОДУЛИ
+# ============================================================
+class ModuleSpec:
+    """Одно объявление модуля из conf.yaml.
+
+    repo  — git-ссылка (https, ssh или git@host:path);
+    path  — локальная папка для разработки, без git;
+    entry — переопределение точки входа, иначе берётся из module.yaml репозитория.
+    """
+
+    __slots__ = (
+        "key",
+        "repo",
+        "ref",
+        "path",
+        "entry",
+        "name",
+        "description",
+        "sync",
+        "env",
+        "source_index",
+    )
+
+    def __init__(self, spec: dict, index: int) -> None:
+        self.source_index = index
+        key = str(spec.get("key") or "").strip()
+        if not KEY_RE.match(key):
+            raise ConfigError(
+                f"modules[{index}]: key={key!r} недопустим. "
+                "Разрешены латиница в нижнем регистре, цифры, '.', '_', '-' (до 64 символов)"
+            )
+        self.key = key
+
+        self.repo = _opt_str(spec.get("repo"))
+        self.path = _opt_str(spec.get("path"))
+        if not self.repo and not self.path:
+            raise ConfigError(f"modules[{index}] ({key}): нужен repo (git-ссылка) или path")
+        if self.repo and self.path:
+            raise ConfigError(f"modules[{index}] ({key}): repo и path взаимоисключающие")
+
+        self.ref = _opt_str(spec.get("ref"))
+        self.entry = _opt_str(spec.get("entry"))
+        self.name = _opt_str(spec.get("name"))
+        self.description = _opt_str(spec.get("description"))
+        self.sync = spec.get("sync", True)
+        self.sync = self.sync if isinstance(self.sync, bool) else True
+
+        env = spec.get("env") or {}
+        self.env = (
+            {str(k): str(v) for k, v in env.items()}
+            if isinstance(env, dict)
+            else {}
+        )
+
+    @property
+    def location(self) -> str:
+        return self.repo or self.path or ""
+
+    @property
+    def is_git(self) -> bool:
+        return bool(self.repo)
+
+    def to_dict(self) -> dict:
+        return {
+            "key": self.key,
+            "repo": self.repo,
+            "path": self.path,
+            "ref": self.ref,
+            "entry": self.entry,
+            "name": self.name,
+            "description": self.description,
+            "sync": self.sync,
+        }
+
+
+def _opt_str(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def module_specs() -> list[ModuleSpec]:
+    """Все объявленные модули. Дубликаты ключей — ошибка конфига."""
+    raw = load_conf().get("modules") or []
+    if not isinstance(raw, list):
+        raise ConfigError("conf.yaml: modules должен быть списком")
+
+    specs: list[ModuleSpec] = []
+    seen: dict[str, int] = {}
+    for index, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise ConfigError(f"modules[{index}]: ожидался словарь, получено {type(item).__name__}")
+        spec = ModuleSpec(item, index)
+        if spec.key in seen:
+            raise ConfigError(
+                f"modules[{index}]: ключ {spec.key!r} уже занят в modules[{seen[spec.key]}]"
+            )
+        seen[spec.key] = index
+        specs.append(spec)
+    return specs
+
+
+def active_module_key() -> str | None:
+    """active_module.txt важнее conf.yaml: панель переключает именно файлом."""
+    runtime = ROOT / "active_module.txt"
+    try:
+        name = runtime.read_text(encoding="utf-8").strip()
+    except OSError:
+        name = ""
+    if name:
+        return name
+
+    value = load_conf().get("active_module")
+    text = str(value).strip() if value is not None else ""
+    return text or None
+
+
+def write_active_module(key: str) -> None:
+    (ROOT / "active_module.txt").write_text(key + "\n", encoding="utf-8")
