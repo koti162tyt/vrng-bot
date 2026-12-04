@@ -70,10 +70,15 @@ try:
     report = modules.sync(spec)
     check("sync клонирует модуль", report["action"] == "cloned", str(report))
     check("папка модуля создана", (MODULES_DIR / "demo" / "bot.py").is_file())
-    check("клон вне репозитория ядра",
-          str(MODULES_DIR) not in str((ROOT / "modules").resolve()),
-          str(MODULES_DIR))
-    check("по умолчанию клоны вне репо", ".modules" in str(config.ROOT.parent / ".modules"))
+    saved_dir = os.environ.pop("BOT_MODULES_DIR", None)
+    try:
+        check("по умолчанию modules/ внутри проекта",
+              config._modules_dir() == (ROOT / "modules").resolve(), str(config._modules_dir()))
+    finally:
+        if saved_dir is not None:
+            os.environ["BOT_MODULES_DIR"] = saved_dir
+    check("modules/ исключён из git",
+          "modules/" in (ROOT / ".gitignore").read_text(encoding="utf-8"))
 
     # --- 3. точка входа и запуск ---
     launch = modules.launch_spec(spec)

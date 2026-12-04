@@ -188,7 +188,9 @@ try:
     check("модуль читает конфиг через core", "MODULE_CONFIG_OK=True" in out, out[-800:])
     check("cwd модуля — его папка", "cwd=" in out and "modules\\demo" in out.replace("/", "\\").lower(), out[-800:])
     check("лог модуля транслируется без порчи кириллицы", "Demo Runner Module] MODULE_READY" in out, out[-800:])
-    check("клон модуля вне репозитория ядра", "modules" in str(MODULES) and str(ROOT / "modules") != str(MODULES), str(MODULES))
+    check("клон модуля внутри проекта", Path(str(MODULES)).is_dir(), str(MODULES))
+    check("клиентский клон не попадает в git",
+          "modules/" in (ROOT / ".gitignore").read_text(encoding="utf-8"))
 finally:
     if proc.poll() is None:
         proc.kill()

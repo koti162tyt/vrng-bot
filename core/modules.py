@@ -3,8 +3,8 @@
 
 Модуль — это отдельный проект, объявленный в conf.yaml ссылкой на git.
 Раннер не знает заранее, что внутри: он клонирует репозиторий в каталог
-клонов (по умолчанию .modules рядом с репозиторием ядра) и запускает
-точку входа отдельным процессом. В репозитории ядра клонов нет.
+modules/ внутри проекта и запускает точку входа отдельным процессом.
+Каталог исключён из git, поэтому клоны не попадают в коммиты ядра.
 """
 
 from __future__ import annotations
@@ -69,7 +69,7 @@ def _clone_url(spec: config.ModuleSpec) -> str:
 
 
 def module_dir(spec: config.ModuleSpec) -> Path:
-    """Папка модуля: <каталог клонов>/<key> для git, либо указанный path."""
+    """Папка модуля: modules/<key> внутри проекта, либо указанный path."""
     if spec.path:
         return Path(spec.path).expanduser().resolve()
     return config.MODULES_DIR / spec.key
@@ -243,7 +243,7 @@ def resolve_active() -> config.ModuleSpec | None:
 
 
 def orphans() -> list[str]:
-    """Папки в каталоге клонов, которых нет в conf.yaml — кандидаты на удаление."""
+    """Папки в modules/, которых нет в conf.yaml — кандидаты на удаление."""
     declared = {spec.key for spec in config.module_specs()}
     root = config.MODULES_DIR
     if not root.is_dir():

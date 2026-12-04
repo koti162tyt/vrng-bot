@@ -79,11 +79,11 @@ def load_conf() -> dict:
 
 
 def _modules_dir() -> Path:
-    """Каталог клонов модулей — вне репозитория ядра.
+    """Каталог клонов модулей — внутри проекта, но не в git.
 
-    Порядок: BOT_MODULES_DIR > modules_dir из conf.yaml > каталог рядом
-    с репозиторием (<repo>/../.modules). Внутрь репозитория клоны не попадают,
-    поэтому рабочее дерево ядра остаётся чистым.
+    Порядок: BOT_MODULES_DIR > modules_dir из conf.yaml > <repo>/modules.
+    Каталог исключён из индекса через .gitignore, поэтому клоны модулей
+    не попадают в коммиты ядра, хотя лежат ниже репозитория.
     """
     env_value = (os.getenv("BOT_MODULES_DIR") or "").strip()
     if env_value:
@@ -96,7 +96,7 @@ def _modules_dir() -> Path:
     if isinstance(raw, str) and raw.strip():
         return Path(raw.strip()).expanduser().resolve()
 
-    return (ROOT.parent / ".modules").resolve()
+    return (ROOT / "modules").resolve()
 
 
 MODULES_DIR = _modules_dir()
