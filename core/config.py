@@ -101,6 +101,10 @@ def _modules_dir() -> Path:
 
 MODULES_DIR = _modules_dir()
 
+# Зависимости модулей ставим рядом с клонами, но отдельным каталогом:
+# так их можно снести целиком, не трогая исходники.
+DEPS_ROOT = MODULES_DIR.parent / "module-deps"
+
 
 def brand() -> dict:
     cfg = load_conf().get("brand") or {}
@@ -191,6 +195,7 @@ class ModuleSpec:
         "description",
         "sync",
         "enabled",
+        "requirements",
         "env",
         "source_index",
     )
@@ -223,6 +228,9 @@ class ModuleSpec:
         self.enabled = spec.get("enabled", True)
         self.enabled = self.enabled if isinstance(self.enabled, bool) else True
 
+        # Необязательный путь к requirements.txt внутри папки модуля.
+        self.requirements = _opt_str(spec.get("requirements"))
+
         env = spec.get("env") or {}
         self.env = (
             {str(k): str(v) for k, v in env.items()}
@@ -249,15 +257,16 @@ class ModuleSpec:
             "description": self.description,
             "sync": self.sync,
             "enabled": self.enabled,
+            "requirements": self.requirements,
         }
 
 
 def save_enabled(keys: list[str]) -> None:
-    """Сохраняет набор включённых модулей в conf.yaml, не трогая остальное.
+    """Сохраняет набор включённых модулей поверх conf.yaml.
 
-    Читает YAML, проставляет enabled каждому объявленному модулю и пишет файл
-    целиком: так панель может включать и выключать модули на ходу, без
-    перезапуска и без ручной правки конфига.
+    На free Render диск эфемерный: файл переживает работу процесса, но не
+    деплой и не засыпание. Источник истины при старте — переменная окружения
+    MODULES_ENABLED (см. apply_enabled_env), это лишь кэш текущего состояния.
     """
     with CONF_FILE.open("r", encoding="utf-8") as f:
         conf = yaml.safe_load(f) or {}
@@ -313,3 +322,59 @@ def enabled_specs(specs: list[ModuleSpec] | None = None) -> list[ModuleSpec]:
     """Модули, которые должны работать: все объявленные с enabled != false."""
     items = module_specs() if specs is None else specs
     return [spec for spec in items if spec.enabled]
+
+
+# ============================================================
+# СОСТОЯНИЕ ВКЛЮЧЁННЫХ МОДУЛЕЙ (переживает эфемерный диск)
+# ============================================================
+def parse_modules_enabled(value: str | None) -> list[str] | None:
+    """Разбирает MODULES_ENABLED: "alpha,beta" → ["alpha", "beta"].
+
+    Пустая строка — валидное значение: ни один модуль не включён.
+    None означает «переменная не задана».
+    """
+    if value is None:
+        return None
+    return [part.strip() for part in value.replace(";", ",").split(",") if part.strip()]
+
+
+def env_enabled_keys() -> list[str] | None:
+    """Набор включённых модулей из окружения. None — переменная не задана."""
+    return parse_modules_enabled(os.getenv("MODULES_ENABLED"))
+
+
+def apply_enabled_env() -> list[str] | None:
+    """Применяет MODULES_ENABLED к conf.yaml при старте процесса.
+
+    Free Render пересоздаёт диск при каждом деплое и засыпании, поэтому всё,
+    что панель записала в conf.yaml, там не выживает. Переменная окружения
+    живёт в настройках сервиса, поэтому именно она задаёт исходный набор
+    включённых модулей. Если переменная не задана, conf.yaml не трогаем.
+    """
+    keys = env_enabled_keys()
+    if keys is None:
+        return None
+
+    try:
+        declared = {spec.key for spec in module_specs()}
+    except ConfigError:
+        return keys
+
+    unknown = [key for key in keys if key not in declared]
+    if unknown:
+        raise ConfigError(
+            "MODULES_ENABLED ссылается на модули, которых нет в conf.yaml: "
+            + ", ".join(sorted(unknown))
+            + f". Объявлены: {', '.join(sorted(declared)) or '—'}"
+        )
+
+    try:
+        save_enabled(keys)
+    except (ConfigError, OSError) as e:
+        print(f"[config] MODULES_ENABLED не применён: {e}", flush=True)
+    return keys
+
+
+def enabled_state_source() -> str:
+    """Откуда взят набор включённых модулей — для панели и логов."""
+    return "env" if env_enabled_keys() is not None else "conf"

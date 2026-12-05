@@ -272,6 +272,7 @@ def _module_rows() -> list[dict]:
             "name": spec.name or spec.key,
             "entry": None,
             "error": rt.get("last_error"),
+            "deps": rt.get("deps"),
             "cloned": (directory / ".git").is_dir(),
         }
         if row["present"]:
@@ -359,6 +360,8 @@ def _module_table(rows: list[dict]) -> str:
             extra.append(f"{int(row['uptime'])} с")
         if row["restarts"]:
             extra.append(f"рестартов: {row['restarts']}")
+        if row["deps"]:
+            extra.append(f"зависимости: {row['deps']}")
         if row["error"]:
             extra.append('<span style="color:var(--danger-color)">'
                          + html_escape.escape(str(row["error"])) + "</span>")
@@ -441,6 +444,13 @@ def _build_admin_html() -> str:
     running = sum(1 for r in rows if r.get("state") == "running")
     total = len([r for r in rows if "key" in r])
 
+    source = core_config.enabled_state_source()
+    source_note = (
+        '<span style="color:#d97706;">источник: MODULES_ENABLED</span>'
+        if source == "env"
+        else '<span style="color:var(--gray);">источник: conf.yaml</span>'
+    )
+
     role = _get_role() or "?"
     role_badge = f"""
       <div style="background:var(--light-secondary);padding:10px 16px;border-radius:8px;
@@ -449,6 +459,7 @@ def _build_admin_html() -> str:
         <span>Роль: <b style="color:var(--primary-color)">{html_escape.escape(role)}</b>
               &nbsp;·&nbsp; Модулей запущено:
               <b style="color:var(--primary-color)">{running} / {total}</b>
+              &nbsp;·&nbsp; {source_note}
         </span>
         <button type="button"
                 onclick="fetch('/logout',{{method:'POST'}}).then(()=>location.reload())"
@@ -492,6 +503,11 @@ def _build_admin_html() -> str:
         {_module_table(rows)}
         <p style="color:var(--gray);font-size:0.85em;margin-top:8px;">
           {html_escape.escape(l['module_hint'])}
+        </p>
+        <p style="color:#d97706;font-size:0.82em;margin-top:6px;">
+          На бесплатном хостинге диск сбрасывается при деплое и засыпании:
+          клоны и зависимости модулей ставятся заново, а набор включённых
+          модулей после перезапуска берётся из переменной окружения MODULES_ENABLED.
         </p>
         """)
 
@@ -934,6 +950,15 @@ def _registry_init(specs: list) -> None:
 if __name__ == "__main__":
     signal.signal(signal.SIGINT, _shutdown)
     signal.signal(signal.SIGTERM, _shutdown)
+
+    # Free Render пересоздаёт диск: набор включённых модулей берём из env,
+    # иначе после деплоя вернулось бы состояние из git-версии conf.yaml.
+    try:
+        applied = core_config.apply_enabled_env()
+        if applied is not None:
+            print(f"[main] MODULES_ENABLED применён: {', '.join(applied) or '—'}", flush=True)
+    except core_config.ConfigError as e:
+        print(f"[main] MODULES_ENABLED: {e}", flush=True)
 
     try:
         specs = core_config.module_specs()

@@ -1,0 +1,9 @@
+# bash-скрипты на Linux (Render) не терпят CRLF: "bash build.sh" падает
+# с $'\r': command not found. Держим LF принудительно, независимо от Windows.
+*.sh text eol=lf
+
+*.py text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+*.md text eol=lf
+*.txt text eol=lf

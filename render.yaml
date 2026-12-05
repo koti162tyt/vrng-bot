@@ -1,0 +1,28 @@
+services:
+  - type: web
+    name: module-runner
+    runtime: python
+    plan: free
+    buildCommand: "bash build.sh"
+    startCommand: "python main.py"
+    healthCheckPath: /health
+    envVars:
+      # Набор включённых модулей: переживает деплой и засыпание,
+      # потому что живёт в настройках сервиса, а не на диске.
+      - key: MODULES_ENABLED
+        value: ""
+      # Токены панели: задай в дашборде Render, значения ниже — заглушки.
+      - key: ADMIN_TOKEN_OWNER
+        sync: false
+      - key: ADMIN_TOKEN_ADMIN
+        sync: false
+      - key: ADMIN_TOKEN_JUNIOR
+        sync: false
+      # Токены модулей — подхватываются из окружения процесса.
+      - key: DISCORD_TOKEN
+        sync: false
+      - key: OPENROUTER_API_KEY
+        sync: false
+      # Git нужен для клонирования модулей при старте.
+      - key: PYTHONUNBUFFERED
+        value: "1"

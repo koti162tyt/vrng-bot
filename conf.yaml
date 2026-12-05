@@ -14,6 +14,12 @@
 #   name    — подпись в панели
 #   enabled — false, чтобы объявить модуль, но не запускать
 #   sync    — false, чтобы не обновлять модуль из git при старте
+#   requirements — путь к requirements.txt внутри модуля (по умолчанию
+#                  requirements.txt в корне; ставится в отдельный каталог)
+#
+# ВАЖНО для free Render: набор включённых модулей задаёт переменная
+# окружения MODULES_ENABLED (например "alpha,beta"). При старте она
+# перезаписывает enabled здесь, потому что диск на free tier эфемерный.
 #
 # modules:
 #   - key: example-bot

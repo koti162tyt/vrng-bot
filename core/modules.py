@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +21,10 @@ import yaml
 from . import config
 
 MANIFEST_NAME = "module.yaml"
+REQUIREMENTS_NAME = "requirements.txt"
+DEPS_DIR_NAME = ".deps"          # сюда ставим зависимости модуля
 GIT_TIMEOUT = 300
+PIP_TIMEOUT = 600
 
 
 class ModuleError(RuntimeError):
@@ -138,6 +142,104 @@ def _git_error(result: subprocess.CompletedProcess, prefix: str) -> str:
     return f"{prefix} (код {result.returncode})"
 
 
+# ============================================================
+# ЗАВИСИМОСТИ МОДУЛЯ
+# ============================================================
+def deps_dir(spec: config.ModuleSpec) -> Path:
+    """Каталог, куда ставятся зависимости модуля (не в общий site-packages)."""
+    return config.DEPS_ROOT / spec.key
+
+
+def requirements_path(spec: config.ModuleSpec) -> Path | None:
+    """requirements.txt модуля: явно указанный в conf.yaml или в корне папки."""
+    if spec.requirements:
+        candidate = (module_dir(spec) / spec.requirements).resolve()
+        root = module_dir(spec).resolve()
+        if candidate != root and root not in candidate.parents:
+            raise ModuleError(f"{spec.key}: requirements {spec.requirements!r} вне папки модуля")
+        return candidate if candidate.is_file() else None
+
+    default = module_dir(spec) / REQUIREMENTS_NAME
+    return default if default.is_file() else None
+
+
+def _pip(args: list[str]) -> subprocess.CompletedProcess:
+    env = dict(os.environ)
+    env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
+    env["PIP_NO_INPUT"] = "1"
+    try:
+        return subprocess.run(
+            [sys.executable, "-m", "pip", *args],
+            capture_output=True,
+            text=True,
+            timeout=PIP_TIMEOUT,
+            env=env,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as e:
+        raise ModuleError(f"pip не ответил за {PIP_TIMEOUT}s") from e
+
+
+def install_deps(spec: config.ModuleSpec, force: bool = False) -> dict:
+    """Ставит зависимости модуля в его собственный каталог.
+
+    На free Render диск эфемерный, поэтому после клона зависимости надо
+    поставить заново. Изоляция по каталогу (--target) не даёт модулям
+    перетирать пакеты друг друга и зависимости самого раннера.
+    """
+    report: dict[str, Any] = {"key": spec.key, "action": None, "error": None, "packages": 0}
+
+    try:
+        req = requirements_path(spec)
+    except ModuleError as e:
+        report["error"] = str(e)
+        return report
+
+    if req is None:
+        report["action"] = "none"
+        return report
+
+    target = deps_dir(spec)
+    marker = target / ".installed"
+    stamp = _stamp_of(req)
+    if not force and marker.is_file():
+        try:
+            if marker.read_text(encoding="utf-8").strip() == stamp:
+                report["action"] = "cached"
+                return report
+        except OSError:
+            pass
+
+    target.mkdir(parents=True, exist_ok=True)
+    result = _pip(["install", "--upgrade", "--target", str(target), "-r", str(req)])
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        report["error"] = "pip install не удался: " + (detail.splitlines()[-1] if detail else str(result.returncode))
+        return report
+
+    try:
+        marker.write_text(stamp, encoding="utf-8")
+    except OSError:
+        pass
+
+    report["action"] = "installed"
+    return report
+
+
+def _stamp_of(path: Path) -> str:
+    try:
+        st = path.stat()
+        return f"{st.st_mtime_ns}:{st.st_size}"
+    except OSError:
+        return "0:0"
+
+
+def deps_pythonpath(spec: config.ModuleSpec) -> str | None:
+    """PYTHONPATH для запуска модуля с его собственными зависимостями."""
+    target = deps_dir(spec)
+    return str(target) if target.is_dir() else None
+
+
 def read_manifest(directory: Path) -> dict:
     path = directory / MANIFEST_NAME
     try:
@@ -207,11 +309,17 @@ def launch_spec(spec: config.ModuleSpec) -> dict:
     env = {str(k): str(v) for k, v in (manifest.get("env") or {}).items()} \
         if isinstance(manifest.get("env"), dict) else {}
     env.update(spec.env)
-    # Модуль может импортировать core, даже когда его код лежит в другой папке.
-    # PYTHONPATH задаём в UTF-8: иначе на Windows он не переживает перекодировку.
-    env["PYTHONPATH"] = str(config.ROOT) + (
-        os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
-    )
+
+    # Порядок в PYTHONPATH: сначала собственные зависимости модуля, затем
+    # корень раннера (там core), затем унаследованное окружение.
+    paths = []
+    deps = deps_pythonpath(spec)
+    if deps:
+        paths.append(deps)
+    paths.append(str(config.ROOT))
+    if env.get("PYTHONPATH"):
+        paths.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(paths)
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
 

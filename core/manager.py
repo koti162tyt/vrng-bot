@@ -44,6 +44,8 @@ class ModuleRuntime:
         self.op_lock = threading.RLock()
         # Модуль завершился штатно или исчерпал рестарты — сам не поднимаем.
         self.auto_start_blocked = False
+        # Последний отчёт об установке зависимостей: installed | cached | none | ошибка.
+        self.deps: str | None = None
 
     def pid(self) -> int | None:
         proc = self.proc
@@ -66,6 +68,7 @@ class ModuleRuntime:
             "restarts": self.restarts,
             "last_error": self.last_error,
             "exit_code": self.exit_code,
+            "deps": self.deps,
         }
 
 
@@ -89,6 +92,18 @@ class ModuleManager:
         self._lock = threading.Lock()
         self._runtimes: dict[str, ModuleRuntime] = {}
         self._reconciler: threading.Thread | None = None
+        # Блокировки по ключу модуля: панель и реконсилер не должны
+        # одновременно клонировать и запускать один и тот же модуль.
+        self._key_locks: dict[str, threading.RLock] = {}
+        self._key_locks_guard = threading.Lock()
+
+    def _key_lock(self, key: str) -> threading.RLock:
+        with self._key_locks_guard:
+            lock = self._key_locks.get(key)
+            if lock is None:
+                lock = threading.RLock()
+                self._key_locks[key] = lock
+            return lock
 
     # --------------------------------------------------------
     # чтение состояния
@@ -116,14 +131,23 @@ class ModuleManager:
                 pass
 
     def start_module(self, spec: config.ModuleSpec, do_sync: bool = True) -> dict:
-        """Синхронизирует и запускает модуль. Возвращает отчёт."""
-        sync_report: dict = {"key": spec.key, "action": None, "error": None}
+        """Синхронизирует, ставит зависимости и запускает модуль.
+
+        Весь путь выполняется под блокировкой ключа: панель и реконсилер
+        не должны одновременно клонировать один модуль — иначе второй
+        видит недоклонированную папку и падает с «папка не найдена».
+        """
+        with self._key_lock(spec.key):
+            return self._start_locked(spec, do_sync=do_sync)
+
+    def _start_locked(self, spec: config.ModuleSpec, do_sync: bool) -> dict:
+        sync_report: dict = {"key": spec.key, "action": None, "error": None, "deps": None}
 
         if do_sync:
             try:
                 sync_report = modules.sync(spec)
             except modules.ModuleError as e:
-                sync_report = {"key": spec.key, "error": str(e), "action": None}
+                sync_report = {"key": spec.key, "error": str(e), "action": None, "deps": None}
 
             if sync_report.get("error"):
                 with self._lock:
@@ -131,6 +155,26 @@ class ModuleManager:
                     rt.state = "failed"
                     rt.last_error = sync_report["error"]
                 return sync_report
+
+        # Зависимости ставим после клона: на free Render диск пустой при каждом
+        # старте, поэтому без этого шага модуль упадёт на первом import.
+        try:
+            deps_report = modules.install_deps(spec)
+        except modules.ModuleError as e:
+            deps_report = {"key": spec.key, "error": str(e), "action": None}
+        sync_report["deps"] = deps_report
+
+        if deps_report.get("error"):
+            with self._lock:
+                rt = self._runtimes.setdefault(spec.key, ModuleRuntime(spec.key))
+                rt.state = "failed"
+                rt.last_error = str(deps_report["error"])
+            sync_report["error"] = deps_report["error"]
+            return sync_report
+
+        with self._lock:
+            rt = self._runtimes.setdefault(spec.key, ModuleRuntime(spec.key))
+            rt.deps = deps_report.get("action") or "none"
 
         try:
             launch = modules.launch_spec(spec)
@@ -177,6 +221,10 @@ class ModuleManager:
 
     def stop_module(self, key: str, timeout: float = 10.0) -> bool:
         """Гасит модуль. Панель и остальные модули продолжают работу."""
+        with self._key_lock(key):
+            return self._stop_locked(key, timeout=timeout)
+
+    def _stop_locked(self, key: str, timeout: float) -> bool:
         with self._lock:
             rt = self._runtimes.get(key)
             if rt is None:
@@ -221,9 +269,9 @@ class ModuleManager:
         spec = self._spec_for(key)
         if spec is None:
             return False
-        with rt.op_lock:
-            self.stop_module(key)
-            self.start_module(spec, do_sync=False)
+        with self._key_lock(key):
+            self._stop_locked(key, timeout=10.0)
+            self._start_locked(spec, do_sync=False)
         print(f"[modules] {key} перезапущен", flush=True)
         return True
 
