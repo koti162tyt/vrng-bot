@@ -43,6 +43,7 @@
 #       BOT_TOKEN: "${BOT_TOKEN}"
 modules:
     - repo: https://github.com/koti162tyt/ozernik-module.git
+    - repo: https://github.com/koti162tyt/gh-tg-ai-module.git
 
 # Каталог клонов модулей: по умолчанию modules/ внутри проекта.
 # Каталог исключён из git — клоны живут рядом с кодом, но не в коммитах.
