@@ -276,6 +276,7 @@ def _module_rows() -> list[dict]:
             "entry": None,
             "error": rt.get("last_error"),
             "deps": rt.get("deps"),
+            "missing_env": rt.get("missing_env") or [],
             "cloned": (directory / ".git").is_dir(),
         }
         if row["present"]:

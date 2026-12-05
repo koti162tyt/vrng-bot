@@ -46,6 +46,8 @@ class ModuleRuntime:
         self.auto_start_blocked = False
         # Последний отчёт об установке зависимостей: installed | cached | none | ошибка.
         self.deps: str | None = None
+        # Переменные из манифеста, которых нет в окружении раннера.
+        self.missing_env: list[str] = []
         # Клонирование: если оно ещё ни разу не удалось, надо повторять с
         # нарастающей паузой. На free Render первый clone может упасть из-за
         # сети, и модуль обязан подняться сам, когда сеть вернётся.
@@ -75,6 +77,7 @@ class ModuleRuntime:
             "last_error": self.last_error,
             "exit_code": self.exit_code,
             "deps": self.deps,
+            "missing_env": list(self.missing_env),
         }
 
 
@@ -212,6 +215,21 @@ class ModuleManager:
         with self._lock:
             rt = self._runtimes.get(spec.key) or ModuleRuntime(spec.key)
             self._runtimes[spec.key] = rt
+
+        # Незаданные переменные окружения — частая причина «модуль не
+        # запускается»: манифест ссылается на ${TOKEN}, а в окружении его нет.
+        missing_env = launch.get("missing_env") or []
+        if missing_env:
+            warning = (
+                "не заданы переменные окружения: " + ", ".join(missing_env)
+                + " — модуль получит пустые значения"
+            )
+            with self._lock:
+                rt.missing_env = missing_env
+            print(f"[modules] {spec.key}: {warning}", flush=True)
+        else:
+            with self._lock:
+                rt.missing_env = []
 
         # Один старт на модуль: реконсилер и панель не должны поднять два процесса.
         with rt.op_lock:

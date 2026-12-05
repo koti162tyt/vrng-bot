@@ -303,6 +303,12 @@ def module_row(row: dict) -> str:
     if row.get("error"):
         error = f'<div class="err">{esc(row["error"])}</div>'
 
+    if row.get("missing_env"):
+        error += (
+            '<div class="err">не заданы переменные: '
+            + esc(", ".join(row["missing_env"])) + "</div>"
+        )
+
     return f"""
       <tr data-key="{esc(row['key'])}">
         <td>

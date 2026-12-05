@@ -275,6 +275,45 @@ def deps_pythonpath(spec: config.ModuleSpec) -> str | None:
     return str(target) if target.is_dir() else None
 
 
+# ============================================================
+# ПОДСТАНОВКА ПЕРЕМЕННЫХ
+# ============================================================
+_ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def _expand_env(value: str) -> tuple[str, list[str]]:
+    """Подставляет ${VAR} из окружения раннера.
+
+    Возвращает (значение, список незаданных имён). Незаданная переменная
+    превращается в пустую строку: пустое значение модуль хотя бы явно
+    отвергнет, а литерал "${VAR}" ошибочно принимает за токен.
+    """
+    missing: list[str] = []
+    if not isinstance(value, str) or "${" not in value:
+        return value, missing
+
+    def replace(match: re.Match) -> str:
+        name = match.group(1)
+        resolved = os.getenv(name)
+        if resolved is None:
+            missing.append(name)
+            return ""
+        return resolved
+
+    return _ENV_REF.sub(replace, value), missing
+
+
+def expand_env_map(env: dict) -> tuple[dict, list[str]]:
+    """Подставляет ${...} во всех значениях словаря окружения."""
+    result: dict[str, str] = {}
+    missing: list[str] = []
+    for key, value in env.items():
+        resolved, absent = _expand_env(str(value))
+        result[key] = resolved
+        missing.extend(absent)
+    return result, sorted(set(missing))
+
+
 def read_manifest(directory: Path) -> dict:
     path = directory / MANIFEST_NAME
     try:
@@ -452,6 +491,10 @@ def launch_spec(spec: config.ModuleSpec) -> dict:
         if isinstance(manifest.get("env"), dict) else {}
     env.update(spec.env)
 
+    # Значения вида ${VAR} подставляются из окружения раннера: модуль держит
+    # в манифесте имена переменных, а не сами секреты.
+    env, missing_env = expand_env_map(env)
+
     # Порядок в PYTHONPATH: сначала собственные зависимости модуля, затем
     # корень раннера (там core), затем унаследованное окружение.
     paths = []
@@ -472,6 +515,7 @@ def launch_spec(spec: config.ModuleSpec) -> dict:
         "name": name,
         "description": description,
         "env": env,
+        "missing_env": missing_env,
     }
 
 
