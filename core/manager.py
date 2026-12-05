@@ -46,6 +46,12 @@ class ModuleRuntime:
         self.auto_start_blocked = False
         # Последний отчёт об установке зависимостей: installed | cached | none | ошибка.
         self.deps: str | None = None
+        # Клонирование: если оно ещё ни разу не удалось, надо повторять с
+        # нарастающей паузой. На free Render первый clone может упасть из-за
+        # сети, и модуль обязан подняться сам, когда сеть вернётся.
+        self.synced_ok = False
+        self.sync_attempts = 0
+        self.next_sync_at = 0.0
 
     def pid(self) -> int | None:
         proc = self.proc
@@ -143,7 +149,13 @@ class ModuleManager:
     def _start_locked(self, spec: config.ModuleSpec, do_sync: bool) -> dict:
         sync_report: dict = {"key": spec.key, "action": None, "error": None, "deps": None}
 
-        if do_sync:
+        with self._lock:
+            rt = self._runtimes.setdefault(spec.key, ModuleRuntime(spec.key))
+
+        # Если предыдущий clone упал, повторяем его, даже когда панель или
+        # реконсилер просят старт без синхронизации: иначе модуль навсегда
+        # останется «папка не найдена».
+        if do_sync or not rt.synced_ok:
             try:
                 sync_report = modules.sync(spec)
             except modules.ModuleError as e:
@@ -151,10 +163,21 @@ class ModuleManager:
 
             if sync_report.get("error"):
                 with self._lock:
-                    rt = self._runtimes.setdefault(spec.key, ModuleRuntime(spec.key))
+                    rt.sync_attempts += 1
+                    backoff = min(300.0, 5.0 * (2 ** min(rt.sync_attempts - 1, 6)))
+                    rt.next_sync_at = time.monotonic() + backoff
                     rt.state = "failed"
                     rt.last_error = sync_report["error"]
                 return sync_report
+
+            with self._lock:
+                rt.synced_ok = True
+                rt.sync_attempts = 0
+                rt.next_sync_at = 0.0
+
+        # Модуль уже склонирован — дальше только зависимости и запуск.
+        if sync_report.get("action") is None:
+            sync_report["action"] = "cached"
 
         # Зависимости ставим после клона: на free Render диск пустой при каждом
         # старте, поэтому без этого шага модуль упадёт на первом import.
@@ -317,6 +340,16 @@ class ModuleManager:
                 self.start_module(wanted[key])
                 started.append(key)
                 continue
+
+            if not rt.synced_ok:
+                # Клон ещё не удавался: пробуем снова, но не чаще паузы,
+                # иначе недоступный git займёт все циклы реконсиляции.
+                if time.monotonic() < rt.next_sync_at:
+                    continue
+                self.start_module(wanted[key])
+                started.append(key)
+                continue
+
             if rt.state in ("failed", "stopped") and rt.auto_start_blocked:
                 # Модуль упал или завершился сам: автоматически не воскрешаем,
                 # иначе падение в цикле будет держать панель в вечном рестарте.

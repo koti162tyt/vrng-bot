@@ -5,6 +5,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -57,7 +59,7 @@ os.environ["BOT_MODULES_DIR"] = str(MODULES_DIR)
 os.environ.pop("MODULES_ENABLED", None)
 
 sys.path.insert(0, str(ROOT))
-from core import config, modules
+from core import config, manager, modules
 
 try:
     # --- 1. парсинг MODULES_ENABLED ---
@@ -164,6 +166,56 @@ try:
         check("requirements вне папки отклонён", False)
     except modules.ModuleError as e:
         check("requirements вне папки отклонён", "вне папки" in str(e), str(e))
+
+    # --- 8. недоступный git: повтор с backoff, а не вечный «папка не найдена» ---
+    CONF.write_text(
+        "modules:\n"
+        "  - key: broken\n"
+        "    repo: https://127.0.0.1:9/nonexistent/repo.git\n"
+        "    name: Broken\n",
+        encoding="utf-8",
+    )
+    config._cache["stamp"] = None
+
+    calls = {"n": 0}
+    real_sync = modules.sync
+
+    def counting_sync(spec):
+        calls["n"] += 1
+        return real_sync(spec)
+
+    modules.sync = counting_sync
+    stop = threading.Event()
+    mgr = manager.ModuleManager(
+        stop_event=stop,
+        supervisor={"delay": 0.1, "max_restarts": 1, "reset_after": 60.0},
+        on_log=lambda k, s, l: None,
+        index_of=lambda k: 0,
+    )
+    try:
+        mgr.reconcile()
+        first = (mgr.snapshot().get("broken") or {}).get("last_error") or ""
+        check("ошибка клонирования сохраняется дословно",
+              "не удалось клонировать" in first, first[:80])
+
+        for _ in range(3):
+            mgr.reconcile()
+            time.sleep(0.3)
+        check("в пределах паузы повторных клонов нет", calls["n"] == 1, f"попыток: {calls['n']}")
+        check("ошибка не подменяется на «папка не найдена»",
+              "не удалось клонировать" in ((mgr.snapshot().get("broken") or {}).get("last_error") or ""),
+              str(mgr.snapshot().get("broken"))[:120])
+
+        mgr.get("broken").next_sync_at = time.monotonic() - 1.0
+        before = calls["n"]
+        mgr.reconcile()
+        check("после паузы клон повторяется", calls["n"] > before, f"было {before}, стало {calls['n']}")
+        check("backoff растёт", mgr.get("broken").sync_attempts >= 2,
+              str(mgr.get("broken").sync_attempts))
+    finally:
+        stop.set()
+        mgr.stop_all(timeout=2.0)
+        modules.sync = real_sync
 
 finally:
     os.environ.pop("MODULES_ENABLED", None)
