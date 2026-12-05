@@ -164,6 +164,7 @@ UI_DEFAULTS = {
         "hard_restart": "☠️ Жёсткий рестарт панели",
         "module_heading": "🎛️ Модули",
         "module_sync": "🔄 Синхронизировать",
+        "module_enable_all": "▶ Включить все",
         "module_hint": "Список берётся из conf.yaml. Включение и выключение применяется сразу, без перезапуска панели.",
         "prompt_heading": "📝 Системный промпт",
         "save_prompt": "💾 Сохранить промпт",
@@ -445,11 +446,10 @@ def _build_admin_html() -> str:
     total = len([r for r in rows if "key" in r])
 
     source = core_config.enabled_state_source()
-    source_note = (
-        '<span style="color:#d97706;">источник: MODULES_ENABLED</span>'
-        if source == "env"
-        else '<span style="color:var(--gray);">источник: conf.yaml</span>'
-    )
+    source_note = {
+        "env-all": '<span style="color:#d97706;">источник: MODULES_ENABLED=all — включены все</span>',
+        "env": '<span style="color:#d97706;">источник: MODULES_ENABLED</span>',
+    }.get(source, '<span style="color:var(--gray);">источник: conf.yaml</span>')
 
     role = _get_role() or "?"
     role_badge = f"""
@@ -493,12 +493,19 @@ def _build_admin_html() -> str:
                   style="padding:10px 20px;border-radius:8px;border:1px solid var(--border-color);background:var(--white);color:var(--dark);cursor:pointer;font-weight:600;">
             {html_escape.escape(l.get('module_sync', '🔄 Синхронизировать'))}
           </button>"""
+        enable_all_button = ""
+        if _has_perm("toggle") and any(not row.get("enabled") for row in rows if "key" in row):
+            enable_all_button = f"""
+          <button type="button" onclick="moduleAll()"
+                  style="padding:10px 20px;border-radius:8px;border:none;background:var(--primary-color);color:white;cursor:pointer;font-weight:600;">
+            {html_escape.escape(l.get('module_enable_all', '▶ Включить все'))}
+          </button>"""
         parts.append(f"""
         <h2 style="font-size:1.2em;margin:30px 0 12px;font-weight:700;">
           {html_escape.escape(l['module_heading'])}
         </h2>
         <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px;">
-          {''.join(_module_button(row) for row in rows if 'key' in row)}{sync_button}
+          {''.join(_module_button(row) for row in rows if 'key' in row)}{enable_all_button}{sync_button}
         </div>
         {_module_table(rows)}
         <p style="color:var(--gray);font-size:0.85em;margin-top:8px;">
@@ -554,6 +561,19 @@ async function moduleRestart(key){
   const j = await r.json().catch(()=>({}));
   if (!r.ok) { alert(JSON.stringify(j)); return; }
   location.reload();
+}
+async function moduleAll(){
+  const r = await fetch('/modules/enable-all', {method:'POST'});
+  const j = await r.json().catch(()=>({}));
+  if (!r.ok) { alert(JSON.stringify(j)); return; }
+  document.body.innerHTML = '<div style="padding:60px;text-align:center;font-family:sans-serif;color:var(--dark)">⏳ Включаю все модули…</div>';
+  const wait = setInterval(async () => {
+    const s = await fetch('/api/modules.json', {cache:'no-store'}).then(x=>x.json()).catch(()=>null);
+    if (!s) return;
+    const mods = s.modules || [];
+    const busy = mods.some(m => m.state === 'starting' || m.state === 'restarting');
+    if (!busy) { clearInterval(wait); location.reload(); }
+  }, 2000);
 }
 async function syncModules(){
   const r = await fetch('/sync-modules', {method: 'POST'});
@@ -792,6 +812,35 @@ def restart_all_route():
         return jsonify({"error": "forbidden"}), 403
     threading.Timer(1.0, lambda: os._exit(0)).start()
     return jsonify({"status": "dying"})
+
+
+@app.route("/modules/enable-all", methods=["POST"])
+def modules_enable_all_route():
+    """Включает все объявленные модули одним действием."""
+    if not _has_perm("toggle"):
+        return jsonify({"error": "forbidden"}), 403
+
+    try:
+        specs = core_config.module_specs()
+    except core_config.ConfigError as e:
+        return jsonify({"error": str(e)}), 500
+
+    if not specs:
+        return jsonify({"status": "empty", "modules": []})
+
+    keys = [spec.key for spec in specs]
+    try:
+        core_config.save_enabled(keys)
+    except (core_config.ConfigError, OSError) as e:
+        return jsonify({"error": f"не удалось записать conf.yaml: {e}"}), 500
+
+    started = []
+    for spec in core_config.module_specs():
+        threading.Thread(target=manager.start_module, args=(spec,), daemon=True).start()
+        started.append(spec.key)
+
+    print(f"[main] enable-all: {', '.join(started)}", flush=True)
+    return jsonify({"status": "enabling", "modules": started})
 
 
 @app.route("/module/<key>/enable", methods=["POST"])

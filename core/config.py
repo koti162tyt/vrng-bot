@@ -224,7 +224,9 @@ class ModuleSpec:
         self.sync = spec.get("sync", True)
         self.sync = self.sync if isinstance(self.sync, bool) else True
 
-        # enabled: false — модуль объявлен, но не запускается (выключен в панели).
+        # enabled: false — единственный способ не запускать модуль по умолчанию.
+        # Модуль, объявленный в conf.yaml, работает сразу: не нужно ничего
+        # включать вручную ни в конфиге, ни в панели.
         self.enabled = spec.get("enabled", True)
         self.enabled = self.enabled if isinstance(self.enabled, bool) else True
 
@@ -338,9 +340,40 @@ def parse_modules_enabled(value: str | None) -> list[str] | None:
     return [part.strip() for part in value.replace(";", ",").split(",") if part.strip()]
 
 
+ALL_KEYWORDS = frozenset({"all", "*", "все"})
+
+
 def env_enabled_keys() -> list[str] | None:
     """Набор включённых модулей из окружения. None — переменная не задана."""
     return parse_modules_enabled(os.getenv("MODULES_ENABLED"))
+
+
+def _expand_all(keys: list[str], declared: list[str]) -> list[str]:
+    """Раскрывает "all,-gamma" в конкретный список ключей.
+
+    all  — все объявленные модули;
+    -key — исключить модуль;
+    key  — включить модуль.
+
+    Если заданы только исключения ("-gamma"), считаем что имелось в виду
+    «все, кроме перечисленных» — это естественное чтение такой записи.
+    """
+    has_all = any(key.lower() in ALL_KEYWORDS for key in keys)
+    excluded = {key[1:].strip() for key in keys if key.startswith("-") and len(key) > 1}
+    explicit = [
+        key for key in keys
+        if not key.startswith("-") and key.lower() not in ALL_KEYWORDS
+    ]
+
+    if has_all:
+        return [key for key in declared if key not in excluded]
+
+    # Только исключения ("-gamma") читаются как «все, кроме перечисленных».
+    if not explicit and excluded:
+        return [key for key in declared if key not in excluded]
+
+    # Пустое значение — «не включать ничего», а не «включить всё».
+    return [key for key in explicit if key not in excluded]
 
 
 def apply_enabled_env() -> list[str] | None:
@@ -356,11 +389,13 @@ def apply_enabled_env() -> list[str] | None:
         return None
 
     try:
-        declared = {spec.key for spec in module_specs()}
+        declared = [spec.key for spec in module_specs()]
     except ConfigError:
         return keys
 
-    unknown = [key for key in keys if key not in declared]
+    resolved = _expand_all(keys, declared)
+
+    unknown = [key for key in resolved if key not in declared]
     if unknown:
         raise ConfigError(
             "MODULES_ENABLED ссылается на модули, которых нет в conf.yaml: "
@@ -369,12 +404,17 @@ def apply_enabled_env() -> list[str] | None:
         )
 
     try:
-        save_enabled(keys)
+        save_enabled(resolved)
     except (ConfigError, OSError) as e:
         print(f"[config] MODULES_ENABLED не применён: {e}", flush=True)
-    return keys
+    return resolved
 
 
 def enabled_state_source() -> str:
     """Откуда взят набор включённых модулей — для панели и логов."""
-    return "env" if env_enabled_keys() is not None else "conf"
+    keys = env_enabled_keys()
+    if keys is None:
+        return "conf"
+    if any(key.lower() in ALL_KEYWORDS for key in keys):
+        return "env-all"
+    return "env"

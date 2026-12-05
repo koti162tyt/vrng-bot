@@ -7,10 +7,11 @@ services:
     startCommand: "python main.py"
     healthCheckPath: /health
     envVars:
-      # Набор включённых модулей: переживает деплой и засыпание,
-      # потому что живёт в настройках сервиса, а не на диске.
+      # Все объявленные модули включаются сразу; переменная нужна только
+      # чтобы ограничить набор. Форматы: all | all,-gamma | -gamma | alpha,beta
+      # Пустое значение — не запускать ничего. Не задана — включены все.
       - key: MODULES_ENABLED
-        value: ""
+        value: "all"
       # Токены панели: задай в дашборде Render, значения ниже — заглушки.
       - key: ADMIN_TOKEN_OWNER
         sync: false

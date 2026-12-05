@@ -70,6 +70,19 @@ try:
           config.parse_modules_enabled("") == [])
     check("парсер: unset — None", config.parse_modules_enabled(None) is None)
 
+    # --- 1b. "all" включает всё объявленное ---
+    declared = ["alpha", "beta", "gamma"]
+    for raw in ("all", "*", "все"):
+        check(f"all-режим: {raw!r} включает всё",
+              config._expand_all(config.parse_modules_enabled(raw), declared) == declared,
+              str(config._expand_all(config.parse_modules_enabled(raw), declared)))
+    check("all с исключением", 
+          config._expand_all(config.parse_modules_enabled("all,-gamma"), declared) == ["alpha", "beta"])
+    check("только исключение = все кроме",
+          config._expand_all(config.parse_modules_enabled("-gamma"), declared) == ["alpha", "beta"])
+    check("пустое значение не включает всё",
+          config._expand_all(config.parse_modules_enabled(""), declared) == [])
+
     # --- 2. env задаёт исходный набор ---
     check("без env источник — conf", config.enabled_state_source() == "conf")
     # beta выключен явно, gamma без поля enabled — по умолчанию включён.
