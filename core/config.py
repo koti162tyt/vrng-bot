@@ -26,6 +26,37 @@ CONF_FILE = Path(os.getenv("BOT_CONF_FILE") or (ROOT / "conf.yaml"))
 
 KEY_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
+
+def key_from_location(location: str) -> str:
+    """Имя модуля из ссылки на репозиторий.
+
+    https://github.com/user/my-bot.git   → my-bot
+    git@github.com:user/my-bot.git       → my-bot
+    /home/user/projects/my_bot           → my-bot
+    """
+    text = (location or "").strip()
+    if not text:
+        return ""
+
+    # Отрезаем хвосты страницы браузера.
+    for tail in ("/tree/", "/blob/", "/commits/", "/releases", "/issues", "/pulls"):
+        index = text.find(tail)
+        if index != -1:
+            text = text[:index]
+            break
+
+    text = text.rstrip("/").rstrip("\\")
+    name = re.split(r"[/\\]", text)[-1]
+    if name.endswith(".git"):
+        name = name[:-4]
+
+    # Приводим к безопасному виду: нижний регистр, допустимые символы.
+    name = name.strip().lower()
+    name = re.sub(r"[^a-z0-9._-]+", "-", name)
+    name = re.sub(r"-{2,}", "-", name).strip("-._")
+
+    return name[:64]
+
 DEFAULT_BRAND = {
     "title": "Панель управления",
     "subtitle": "Статус сервиса и управление модулями",
@@ -202,20 +233,26 @@ class ModuleSpec:
 
     def __init__(self, spec: dict, index: int) -> None:
         self.source_index = index
-        key = str(spec.get("key") or "").strip()
-        if not KEY_RE.match(key):
-            raise ConfigError(
-                f"modules[{index}]: key={key!r} недопустим. "
-                "Разрешены латиница в нижнем регистре, цифры, '.', '_', '-' (до 64 символов)"
-            )
-        self.key = key
 
         self.repo = _opt_str(spec.get("repo"))
         self.path = _opt_str(spec.get("path"))
         if not self.repo and not self.path:
-            raise ConfigError(f"modules[{index}] ({key}): нужен repo (git-ссылка) или path")
+            raise ConfigError(f"modules[{index}]: нужен repo (git-ссылка) или path")
         if self.repo and self.path:
-            raise ConfigError(f"modules[{index}] ({key}): repo и path взаимоисключающие")
+            raise ConfigError(f"modules[{index}]: repo и path взаимоисключающие")
+
+        # key необязателен: если его нет, берём имя репозитория из ссылки.
+        # Так в conf.yaml достаточно одной строки repo.
+        key = str(spec.get("key") or "").strip()
+        if not key:
+            key = key_from_location(self.repo or self.path or "")
+        if not KEY_RE.match(key):
+            raise ConfigError(
+                f"modules[{index}]: key={key!r} недопустим. "
+                "Разрешены латиница в нижнем регистре, цифры, '.', '_', '-' (до 64 символов). "
+                "Укажи key явно, если из ссылки имя не выводится."
+            )
+        self.key = key
 
         self.ref = _opt_str(spec.get("ref"))
         self.entry = _opt_str(spec.get("entry"))

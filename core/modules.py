@@ -10,6 +10,7 @@ modules/ внутри проекта и запускает точку входа
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -294,6 +295,106 @@ def _entry_from_manifest(manifest: dict) -> str | None:
     return None
 
 
+# ============================================================
+# ИМЯ И ОПИСАНИЕ ИЗ РЕПОЗИТОРИЯ
+# ============================================================
+README_CANDIDATES = ("README.md", "readme.md", "README.MD", "README.rst", "README", "README.txt")
+DESCRIPTION_LIMIT = 300
+
+# Служебные строки, которые не годятся в описание.
+_BADGE_LINE = re.compile(r"^\s*[\[!<]")
+
+
+def repo_display_name(spec: config.ModuleSpec) -> str:
+    """Человеческое имя модуля из названия репозитория.
+
+    my-bot  → My Bot
+    my_bot  → My Bot
+    vrngbot → vrngbot   (без разделителей не гадаем)
+    """
+    base = config.key_from_location(spec.location) or spec.key
+    if "-" in base or "_" in base:
+        parts = re.split(r"[-_]+", base)
+        return " ".join(part[:1].upper() + part[1:] for part in parts if part)
+    return base
+
+
+def _strip_markdown(text: str) -> str:
+    """Убирает разметку, чтобы описание читалось в панели."""
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", text)        # картинки
+    text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text)     # ссылки → текст
+    text = re.sub(r"`([^`]*)`", r"\1", text)                 # инлайн-код
+    text = re.sub(r"(\*\*|__)(.+?)\1", r"\2", text)          # жирный
+    text = re.sub(r"(\*|_)(.+?)\1", r"\2", text)             # курсив
+    text = re.sub(r"</?[a-zA-Z][^>]*>", "", text)            # html-теги
+    return text.strip()
+
+
+def readme_summary(spec: config.ModuleSpec, limit: int = DESCRIPTION_LIMIT) -> str:
+    """Первое осмысленное предложение или абзац из README модуля.
+
+    Пропускает заголовки верхнего уровня, бейджи, html и пустые строки:
+    в описание попадает обычный текст, который что-то говорит о модуле.
+    """
+    directory = module_dir(spec)
+    if not directory.is_dir():
+        return ""
+
+    readme = None
+    for candidate in README_CANDIDATES:
+        path = directory / candidate
+        if path.is_file():
+            readme = path
+            break
+    if readme is None:
+        return ""
+
+    try:
+        raw = readme.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+    paragraph: list[str] = []
+    for line in raw.splitlines():
+        stripped = line.strip()
+
+        if stripped.startswith("#"):
+            # Заголовок: если это просто название проекта — пропускаем,
+            # но он же разрывает уже начатый абзац.
+            if paragraph:
+                break
+            continue
+
+        if not stripped:
+            if paragraph:
+                break
+            continue
+
+        if _BADGE_LINE.match(stripped):
+            continue
+        if stripped.startswith(("---", "===", "```", ">", "|")):
+            continue
+        if stripped.startswith(("<", "<!--")):
+            continue
+
+        paragraph.append(_strip_markdown(stripped))
+
+    text = " ".join(part for part in paragraph if part).strip()
+    if not text:
+        return ""
+
+    # Обрезаем по границе предложения, если она есть рядом с лимитом.
+    if len(text) > limit:
+        cut = text[:limit]
+        for sep in (". ", "! ", "? "):
+            index = cut.rfind(sep)
+            if index > limit * 0.5:
+                return cut[: index + 1].strip()
+        return cut.rstrip() + "…"
+
+    return text
+
+
 def find_entry(spec: config.ModuleSpec) -> tuple[str, dict]:
     """Точка входа из conf.yaml, иначе из module.yaml. Проверяет границы папки."""
     directory = module_dir(spec)
@@ -333,12 +434,19 @@ def launch_spec(spec: config.ModuleSpec) -> dict:
     name = spec.name
     if not name:
         value = manifest.get("name")
-        name = value.strip() if isinstance(value, str) and value.strip() else spec.key
+        name = value.strip() if isinstance(value, str) and value.strip() else ""
 
     description = spec.description
     if not description:
         value = manifest.get("description")
         description = value.strip() if isinstance(value, str) and value.strip() else ""
+
+    # Ни имени, ни описания может не быть в конфиге и манифесте: тогда имя
+    # берём из названия репозитория, описание — из README.
+    if not name:
+        name = repo_display_name(spec)
+    if not description:
+        description = readme_summary(spec)
 
     env = {str(k): str(v) for k, v in (manifest.get("env") or {}).items()} \
         if isinstance(manifest.get("env"), dict) else {}

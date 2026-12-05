@@ -41,21 +41,39 @@ conf.yaml ──► реестр модулей ──► git clone в modules/<
 
 ## conf.yaml
 
+Минимальное объявление — одна ссылка. Ключ, имя и описание выводятся сами:
+
 ```yaml
 modules:
-  - key: my-bot                 # короткое имя: a-z, 0-9, ., _, -
-    repo: https://github.com/user/my-bot.git
-    ref: main                   # ветка или тег, необязательно
-    entry: bot.py               # если в репозитории нет module.yaml
-    name: "Мой бот"             # подпись в панели
-    description: "Что делает"
-    enabled: true               # false — объявлен, но не запускается
+  - repo: https://github.com/user/my-bot
+```
+
+| Что | Откуда берётся |
+|---|---|
+| `key` | из названия репозитория: `my-bot` |
+| `name` | из названия репозитория: `My Bot` |
+| `description` | первый абзац `README` без разметки, бейджей и картинок |
+
+Полная форма — если что-то нужно переопределить:
+
+```yaml
+modules:
+  - repo: https://github.com/user/my-bot.git
+    key: weather                  # иначе было бы my-bot
+    name: "Погодный бот"          # иначе из названия репозитория
+    description: "Что делает"     # иначе из README
+    ref: main                     # ветка или тег, необязательно
+    entry: bot.py                 # если в репозитории нет module.yaml
+    enabled: true                 # false — объявлен, но не запускается
     env:
-      BOT_TOKEN: "${BOT_TOKEN}" # переменные для процесса модуля
+      BOT_TOKEN: "${BOT_TOKEN}"   # переменные для процесса модуля
 ```
 
 Поля `repo` и `path` взаимоисключающие: `path` указывает на локальную папку
 для разработки, без git. Все модули этого списка запускаются одновременно.
+
+Порядок источников: значение в `conf.yaml` важнее `module.yaml` в
+репозитории, а тот в свою очередь важнее README.
 
 ### Какую ссылку вставлять
 
@@ -248,6 +266,7 @@ Free tier накладывает три ограничения, и раннер 
 
 ```bash
 python smoke_modules.py   # реестр: клон, обновление, границы путей, ошибки конфига
+python smoke_autoname.py  # имя из репозитория и описание из README
 python smoke_render.py    # free Render: env-состояние, эфемерный диск, зависимости
 python smoke_runner.py    # сквозной: панель + один модуль + запуск процесса
 python smoke_multi.py     # параллельные модули и горячее переключение
