@@ -102,6 +102,10 @@ code {
 .state-stopped { color: var(--muted); }
 .details { color: var(--muted); font-size: 0.82rem; }
 .err { color: var(--danger-color); }
+.env-list { margin-top: 6px; font-size: 0.78rem; display: flex; flex-wrap: wrap; gap: 4px 8px; }
+.env-list span { white-space: nowrap; }
+.env-ok { color: var(--ok-color); }
+.env-missing { color: var(--danger-color); font-weight: 600; }
 button, .btn {
   font-family: inherit;
   font-size: 0.88rem;
@@ -286,6 +290,31 @@ def state_label(state: str) -> str:
 # ============================================================
 # ФРАГМЕНТЫ
 # ============================================================
+def _env_list_html(row: dict) -> str:
+    """Список переменных, которые модуль объявил в module.yaml."""
+    declared = row.get("env_declared") or []
+    if not declared:
+        return ""
+
+    missing = set(row.get("missing_env") or [])
+    items = []
+    for item in declared:
+        name = item.get("name", "")
+        mark = "✗" if name in missing else "✓"
+        css = "env-missing" if name in missing else "env-ok"
+        bits = ["обязательная" if item.get("required") else "необязательная"]
+        if item.get("default") is not None:
+            bits.append(f"по умолчанию {item['default']}")
+        if item.get("description"):
+            bits.append(item["description"])
+        title = "; ".join(bits)
+        items.append(
+            f'<span class="{css}" title="{esc(title)}">{mark} {esc(name)}</span>'
+        )
+
+    return '<div class="env-list">' + " ".join(items) + "</div>"
+
+
 def module_row(row: dict) -> str:
     """Одна строка таблицы модулей."""
     state = row.get("state", "stopped")
@@ -309,6 +338,8 @@ def module_row(row: dict) -> str:
             + esc(", ".join(row["missing_env"])) + "</div>"
         )
 
+    env_html = _env_list_html(row)
+
     return f"""
       <tr data-key="{esc(row['key'])}">
         <td>
@@ -319,6 +350,7 @@ def module_row(row: dict) -> str:
         <td>
           <div class="state state-{esc(state)}">{esc(state_label(state))}</div>
           {error}
+          {env_html}
         </td>
         <td class="details">
           <div>PID: <span class="cell-pid">{esc(row.get('pid') or '—')}</span></div>

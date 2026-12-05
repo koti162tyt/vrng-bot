@@ -277,6 +277,7 @@ def _module_rows() -> list[dict]:
             "error": rt.get("last_error"),
             "deps": rt.get("deps"),
             "missing_env": rt.get("missing_env") or [],
+            "env_declared": rt.get("env_declared") or [],
             "cloned": (directory / ".git").is_dir(),
         }
         if row["present"]:
@@ -285,6 +286,11 @@ def _module_rows() -> list[dict]:
                 row["entry"] = Path(entry).name
                 if not spec.name and isinstance(manifest.get("name"), str):
                     row["name"] = manifest["name"] or spec.key
+                # Что модуль просит у окружения — показываем в панели.
+                report = core_modules.requirements_report(manifest)
+                row["env_declared"] = report["declared"]
+                if not row["missing_env"]:
+                    row["missing_env"] = report["missing"]
             except core_modules.ModuleError as e:
                 row["error"] = str(e)
         rows.append(row)

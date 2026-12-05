@@ -314,6 +314,115 @@ def expand_env_map(env: dict) -> tuple[dict, list[str]]:
     return result, sorted(set(missing))
 
 
+# ============================================================
+# ОБЪЯВЛЕНИЕ ПЕРЕМЕННЫХ МОДУЛЕМ
+# ============================================================
+# Модуль сам говорит, что ему нужно, в module.yaml:
+#
+#   env:
+#     DISCORD_TOKEN: {required: true, description: "токен бота"}
+#     LOG_LEVEL:     {default: "info"}
+#     HEALTH_PORT:   "off"          # короткая форма: значение как есть
+#
+# Раннер принимает оба вида. Обязательная переменная без значения —
+# ошибка запуска с указанием имени, а не молчаливый пустой токен.
+
+class EnvRequirement:
+    """Одно требование модуля к окружению."""
+
+    __slots__ = ("name", "value", "required", "default", "description", "secret")
+
+    def __init__(self, name: str, spec) -> None:
+        self.name = name
+        self.description = ""
+        self.required = False
+        self.secret = False
+        self.default: str | None = None
+        self.value: str | None = None
+
+        if isinstance(spec, dict):
+            self.description = str(spec.get("description") or "").strip()
+            self.required = bool(spec.get("required", False))
+            self.secret = bool(spec.get("secret", False))
+
+            default = spec.get("default")
+            if default is not None:
+                self.default = str(default)
+
+            value = spec.get("value")
+            if value is not None:
+                self.value = str(value)
+        elif spec is not None:
+            self.value = str(spec)
+
+    def resolve(self, environ: dict[str, str]) -> tuple[str | None, bool]:
+        """Итоговое значение и признак «не нашлось».
+
+        Приоритет: значение из манифеста (с подстановкой ${...}) →
+        переменная окружения раннера → default из манифеста.
+        """
+        if self.value is not None:
+            resolved, absent = _expand_env(self.value)
+            if not absent:
+                return resolved, False
+
+        from_env = (environ.get(self.name) or "").strip()
+        if from_env:
+            return from_env, False
+
+        if self.default is not None:
+            return self.default, False
+
+        return None, True
+
+    def to_dict(self) -> dict:
+        return {
+            "name": self.name,
+            "required": self.required,
+            "secret": self.secret,
+            "description": self.description,
+            "default": self.default,
+            "has_value": self.value is not None,
+        }
+
+
+def env_requirements(manifest: dict) -> list[EnvRequirement]:
+    """Разбирает секцию env манифеста в список требований."""
+    raw = manifest.get("env")
+    if not isinstance(raw, dict):
+        return []
+    return [EnvRequirement(str(name), spec) for name, spec in raw.items()]
+
+
+def requirements_report(manifest: dict, environ: dict[str, str] | None = None) -> dict:
+    """Что модуль просит, что найдено и чего не хватает.
+
+    Возвращает готовый отчёт для панели: имя, нужно ли обязательно,
+    есть ли значение и человеческое описание.
+    """
+    environ = os.environ if environ is None else environ
+    reqs = env_requirements(manifest)
+
+    found, missing, required_missing, resolved = [], [], [], {}
+    for req in reqs:
+        value, absent = req.resolve(environ)
+        if absent:
+            missing.append(req.name)
+            if req.required:
+                required_missing.append(req.name)
+            continue
+        found.append(req.name)
+        resolved[req.name] = value
+
+    return {
+        "declared": [req.to_dict() for req in reqs],
+        "found": found,
+        "missing": missing,
+        "required_missing": required_missing,
+        "resolved": resolved,
+    }
+
+
 def read_manifest(directory: Path) -> dict:
     path = directory / MANIFEST_NAME
     try:
@@ -487,13 +596,16 @@ def launch_spec(spec: config.ModuleSpec) -> dict:
     if not description:
         description = readme_summary(spec)
 
-    env = {str(k): str(v) for k, v in (manifest.get("env") or {}).items()} \
-        if isinstance(manifest.get("env"), dict) else {}
-    env.update(spec.env)
+    # Модуль сам объявляет, что ему нужно: env в module.yaml. Значения вида
+    # ${VAR} подставляются из окружения раннера, default берётся из манифеста.
+    env, missing_env, required_missing = _build_env(spec, manifest)
 
-    # Значения вида ${VAR} подставляются из окружения раннера: модуль держит
-    # в манифесте имена переменных, а не сами секреты.
-    env, missing_env = expand_env_map(env)
+    if required_missing:
+        raise ModuleError(
+            f"{spec.key}: модуль требует переменные окружения, которых нет: "
+            + ", ".join(required_missing)
+            + ". Задай их в окружении панели (на Render — в Environment)."
+        )
 
     # Порядок в PYTHONPATH: сначала собственные зависимости модуля, затем
     # корень раннера (там core), затем унаследованное окружение.
@@ -516,7 +628,43 @@ def launch_spec(spec: config.ModuleSpec) -> dict:
         "description": description,
         "env": env,
         "missing_env": missing_env,
+        "required_missing": required_missing,
     }
+
+
+def _build_env(spec: config.ModuleSpec, manifest: dict) -> tuple[dict, list[str], list[str]]:
+    """Собирает окружение процесса из объявлений модуля.
+
+    Источники по возрастанию приоритета: default из манифеста → переменная
+    окружения раннера → значение, заданное в conf.yaml. Обязательные
+    переменные без значения возвращаются отдельным списком: решение,
+    запускать ли модуль, принимает вызывающий код.
+    """
+    environ = {k: v for k, v in os.environ.items() if isinstance(v, str)}
+
+    env: dict[str, str] = {}
+    missing: list[str] = []
+    required_missing: list[str] = []
+
+    # 1. Всё, что модуль объявил в module.yaml.
+    for req in env_requirements(manifest):
+        value, absent = req.resolve(environ)
+        if absent:
+            missing.append(req.name)
+            if req.required:
+                required_missing.append(req.name)
+            continue
+        env[req.name] = value if value is not None else ""
+
+    # 2. Явные значения из conf.yaml — самый высокий приоритет.
+    #    Объявление в манифесте остаётся, но значение перекрывается.
+    conf_env, conf_missing = expand_env_map(spec.env)
+    env.update(conf_env)
+    for name in conf_missing:
+        if name not in missing:
+            missing.append(name)
+
+    return env, sorted(set(missing)), sorted(set(required_missing))
 
 
 def resolve_all() -> list[config.ModuleSpec]:

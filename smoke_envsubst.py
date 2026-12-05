@@ -103,8 +103,8 @@ try:
     # case B: переменная не задана
     os.environ.pop("DISCORD_TOKEN_MAIN", None)
     launch = modules.launch_spec(spec)
-    check("незаданная → пусто в env",
-          launch["env"]["DISCORD_TOKEN_MAIN"] == "", repr(launch["env"]["DISCORD_TOKEN_MAIN"]))
+    check("незаданная не подставляется литералом",
+          "${" not in str(launch["env"]), str(launch["env"]))
     check("незаданная видна в missing_env",
           launch["missing_env"] == ["DISCORD_TOKEN_MAIN"], str(launch["missing_env"]))
 
