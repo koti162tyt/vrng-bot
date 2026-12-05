@@ -42,7 +42,7 @@
 #     env:
 #       BOT_TOKEN: "${BOT_TOKEN}"
 modules:
-  []
+    - repo: https://github.com/user/my-bot
 
 # Каталог клонов модулей: по умолчанию modules/ внутри проекта.
 # Каталог исключён из git — клоны живут рядом с кодом, но не в коммитах.
