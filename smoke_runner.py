@@ -152,7 +152,11 @@ try:
     check("анонимный доступ — логин", status == 200)
 
     status, body = get("/api/status.json")
-    check("status.json отдаёт JSON", status == 200 and "services" in body, str(status))
+    check("status.json отдаёт модули и сводку",
+          status == 200 and "modules" in body and "summary" in body, body[:200])
+
+    status, body = get("/api/logs.json?key=demo")
+    check("logs.json отдаёт лог модуля", status == 200 and "lines" in body, body[:200])
 
     status, body = get("/api/modules.json")
     check("modules.json отдаёт список", status == 200 and "demo" in body, body[:200])

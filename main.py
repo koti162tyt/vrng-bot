@@ -24,6 +24,7 @@ from flask import Flask, Response, jsonify, request
 
 from core import config as core_config
 from core import modules as core_modules
+from core import ui as ui_mod
 from core.manager import ModuleManager
 
 from status_registry import (
@@ -36,7 +37,6 @@ from status_registry import (
     snapshot,
     update_service_override,
 )
-from status_assets import STATUS_CSS, STATUS_HTML_TEMPLATE, STATUS_JS
 
 try:
     from waitress import serve as waitress_serve
@@ -260,15 +260,17 @@ def _module_rows() -> list[dict]:
     for spec in specs:
         directory = core_modules.module_dir(spec)
         rt = live.get(spec.key) or {}
+        uptime = rt.get("uptime", 0) or 0
         row = {
             "key": spec.key,
-            "source": spec.location,
+            "source": core_modules.normalize_repo_url(spec.location) if spec.is_git else spec.location,
             "kind": "git" if spec.is_git else "path",
             "present": directory.is_dir(),
             "enabled": spec.enabled,
             "state": rt.get("state", "stopped"),
             "pid": rt.get("pid"),
-            "uptime": rt.get("uptime", 0),
+            "uptime": uptime,
+            "uptime_text": _fmt_uptime(uptime),
             "restarts": rt.get("restarts", 0),
             "name": spec.name or spec.key,
             "entry": None,
@@ -288,103 +290,15 @@ def _module_rows() -> list[dict]:
     return rows
 
 
-def _state_badge(row: dict) -> str:
-    state = row["state"]
-    colors = {
-        "running": "var(--primary-color)",
-        "starting": "#d97706",
-        "restarting": "#d97706",
-        "failed": "var(--danger-color)",
-        "stopped": "var(--gray)",
-    }
-    text = {
-        "running": f"работает · PID {row['pid']}" if row["pid"] else "работает",
-        "starting": "запускается",
-        "restarting": "перезапускается",
-        "failed": "ошибка",
-        "stopped": "остановлен",
-    }.get(state, state)
-    return (f'<b style="color:{colors.get(state, "var(--gray)")}">'
-            f"{html_escape.escape(text)}</b>")
-
-
-def _module_button(row: dict) -> str:
-    label = row["name"]
-    key = row["key"]
-    running = row["state"] in ("running", "starting", "restarting")
-
-    if not row["present"] and row["enabled"]:
-        style = ("background:var(--white);color:var(--gray);"
-                 "border:1px solid var(--border-color);cursor:not-allowed;opacity:0.6;")
-        onclick = " disabled title=\"Модуль ещё не синхронизирован\""
-        suffix = ""
-    else:
-        style = ("background:var(--white);color:var(--dark);"
-                 "border:1px solid var(--border-color);cursor:pointer;")
-        action = "disable" if row["enabled"] else "enable"
-        title = "Выключить" if row["enabled"] else "Включить"
-        onclick = (f' onclick="moduleToggle(\'{key}\',\'{action}\')" '
-                   f'title="{title}"')
-        suffix = " ⏻"
-
-    return (
-        '<span style="display:inline-flex;align-items:center;gap:6px;">'
-        '<button type="button"' + onclick +
-        ' style="padding:10px 20px;border-radius:8px;font-weight:600;' + style + '">' +
-        html_escape.escape(label) + suffix + '</button>'
-        '<button type="button" onclick="moduleRestart(\'' + key + '\')" '
-        'title="Перезапустить только этот модуль" '
-        'style="padding:10px 12px;border-radius:8px;border:1px solid var(--border-color);'
-        'background:var(--white);color:var(--dark);cursor:pointer;">'
-        + ("↻" if running else "▶") + '</button>'
-        "</span>"
-    )
-
-
-def _module_table(rows: list[dict]) -> str:
-    if not rows:
-        return '<p style="color:var(--gray);font-size:0.9em;margin:0 0 12px;">В conf.yaml нет секции modules.</p>'
-    if len(rows) == 1 and "key" not in rows[0] and rows[0].get("error"):
-        return (
-            '<p style="color:var(--danger-color);font-size:0.9em;margin:0 0 12px;">'
-            + html_escape.escape(rows[0]["error"]) + "</p>"
-        )
-
-    tr = []
-    for row in rows:
-        extra = []
-        if not row["enabled"]:
-            extra.append("выключен")
-        if not row["present"]:
-            extra.append("не синхронизирован")
-        if row["uptime"]:
-            extra.append(f"{int(row['uptime'])} с")
-        if row["restarts"]:
-            extra.append(f"рестартов: {row['restarts']}")
-        if row["deps"]:
-            extra.append(f"зависимости: {row['deps']}")
-        if row["error"]:
-            extra.append('<span style="color:var(--danger-color)">'
-                         + html_escape.escape(str(row["error"])) + "</span>")
-
-        tr.append(
-            "<tr>"
-            f'<td style="padding:8px 12px;border-bottom:1px solid var(--border-color);"><code>{html_escape.escape(row["key"])}</code></td>'
-            f'<td style="padding:8px 12px;border-bottom:1px solid var(--border-color);font-size:0.88em;color:var(--gray);word-break:break-all;">{html_escape.escape(row["source"])}</td>'
-            f'<td style="padding:8px 12px;border-bottom:1px solid var(--border-color);font-size:0.88em;">{_state_badge(row)}</td>'
-            f'<td style="padding:8px 12px;border-bottom:1px solid var(--border-color);font-size:0.85em;color:var(--gray);">{" · ".join(extra) or "—"}</td>'
-            "</tr>"
-        )
-
-    return (
-        '<table style="width:100%;border-collapse:collapse;margin-bottom:16px;font-size:0.9em;">'
-        '<thead><tr style="text-align:left;color:var(--gray);font-size:0.85em;">'
-        '<th style="padding:8px 12px;">Ключ</th>'
-        '<th style="padding:8px 12px;">Источник</th>'
-        '<th style="padding:8px 12px;">Состояние</th>'
-        '<th style="padding:8px 12px;">Детали</th>'
-        "</tr></thead><tbody>" + "".join(tr) + "</tbody></table>"
-    )
+def _fmt_uptime(seconds: float) -> str:
+    total = int(seconds or 0)
+    if total < 60:
+        return f"{total} с"
+    minutes = total // 60
+    if minutes < 60:
+        return f"{minutes} мин {total % 60} с"
+    hours = minutes // 60
+    return f"{hours} ч {minutes % 60} мин"
 
 
 # ============================================================
@@ -421,9 +335,23 @@ def _read_prompt() -> str:
         return ""
 
 
+def _footer_html(ui: dict, sections: dict) -> str:
+    if not sections.get("footer"):
+        return ""
+    parts = []
+    copyright_text = (ui["footer"].get("copyright") or "").strip()
+    if copyright_text:
+        parts.append(ui_mod.esc(copyright_text))
+    for link in ui["footer"].get("links") or []:
+        parts.append(
+            f'<a href="{ui_mod.esc(link["url"])}">{ui_mod.esc(link["label"])}</a>'
+        )
+    return " · ".join(parts)
+
+
 def _build_admin_html() -> str:
     ui = _load_ui()
-    l = ui["labels"]
+    labels = ui["labels"]
     sections = dict(ui["sections"])
 
     # Скрываем секции по правам текущей роли
@@ -434,278 +362,107 @@ def _build_admin_html() -> str:
     if not _has_perm("toggle"):
         sections["module"] = False
 
-    prompt_value = _read_prompt()
-    prompt_escaped = (
-        html_escape.escape(prompt_value)
-        if prompt_value
-        else "— пусто, модуль использует встроенный дефолт —"
-    )
-
     rows = _module_rows()
     running = sum(1 for r in rows if r.get("state") == "running")
     total = len([r for r in rows if "key" in r])
 
     source = core_config.enabled_state_source()
     source_note = {
-        "env-all": '<span style="color:#d97706;">источник: MODULES_ENABLED=all — включены все</span>',
-        "env": '<span style="color:#d97706;">источник: MODULES_ENABLED</span>',
-    }.get(source, '<span style="color:var(--gray);">источник: conf.yaml</span>')
+        "env-all": "MODULES_ENABLED=all — включены все",
+        "env": "MODULES_ENABLED",
+    }.get(source, "conf.yaml")
 
     role = _get_role() or "?"
-    role_badge = f"""
-      <div style="background:var(--light-secondary);padding:10px 16px;border-radius:8px;
-                  margin-bottom:20px;font-size:0.9em;color:var(--gray);display:flex;
-                  justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
-        <span>Роль: <b style="color:var(--primary-color)">{html_escape.escape(role)}</b>
-              &nbsp;·&nbsp; Модулей запущено:
-              <b style="color:var(--primary-color)">{running} / {total}</b>
-              &nbsp;·&nbsp; {source_note}
+    blocks = []
+
+    blocks.append(f"""
+      <div class="badge-row">
+        <span>
+          Роль: <b>{ui_mod.esc(role)}</b>
+          &nbsp;·&nbsp; Работает: <b>{running} / {total}</b>
+          &nbsp;·&nbsp; Набор: <b>{ui_mod.esc(source_note)}</b>
         </span>
-        <button type="button"
-                onclick="fetch('/logout',{{method:'POST'}}).then(()=>location.reload())"
-                style="padding:6px 14px;border-radius:6px;border:none;background:var(--danger-color);color:white;cursor:pointer;font-weight:600;font-size:0.85em;">
+        <button type="button" class="btn-danger"
+                onclick="fetch('/logout',{{method:'POST'}}).then(()=>location.reload())">
           🚪 Выйти
         </button>
       </div>
-    """
+    """)
 
-    parts = []
     if sections.get("controls"):
-        parts.append(f"""
-        <h2 style="font-size:1.5em;margin-bottom:20px;font-weight:700;">{html_escape.escape(l['controls_heading'])}</h2>
-        <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:30px;">
-          <button type="button" onclick="if(confirm('Перезапустить все модули? Панель продолжит работу.'))adminPost('/restart-bot')"
-                  style="padding:10px 20px;border-radius:8px;border:none;background:var(--primary-color);color:white;cursor:pointer;font-weight:600;">
-            {html_escape.escape(l['restart_bot'])}
+        blocks.append(f"""
+        <h2>{ui_mod.esc(labels['controls_heading'])}</h2>
+        <div class="toolbar">
+          <button type="button" class="btn-primary" onclick="restartAll()">
+            {ui_mod.esc(labels['restart_bot'])}
           </button>
-          <button type="button" onclick="if(confirm('Жёсткий рестарт? Процесс панели завершится, хостинг поднимет заново.'))adminPost('/restart-all')"
-                  style="padding:10px 20px;border-radius:8px;border:none;background:var(--danger-color);color:white;cursor:pointer;font-weight:600;">
-            {html_escape.escape(l['hard_restart'])}
+          <button type="button" class="btn-danger" onclick="hardRestart()">
+            {ui_mod.esc(labels['hard_restart'])}
           </button>
         </div>
         """)
 
     if sections.get("module"):
-        sync_button = ""
+        toolbar = []
+        if _has_perm("toggle") and any(not r.get("enabled") for r in rows if "key" in r):
+            toolbar.append(
+                f'<button type="button" class="btn-primary" onclick="moduleAll()">'
+                f'{ui_mod.esc(labels.get("module_enable_all", "▶ Включить все"))}</button>'
+            )
         if _has_perm("sync"):
-            sync_button = f"""
-          <button type="button" onclick="syncModules()"
-                  style="padding:10px 20px;border-radius:8px;border:1px solid var(--border-color);background:var(--white);color:var(--dark);cursor:pointer;font-weight:600;">
-            {html_escape.escape(l.get('module_sync', '🔄 Синхронизировать'))}
-          </button>"""
-        enable_all_button = ""
-        if _has_perm("toggle") and any(not row.get("enabled") for row in rows if "key" in row):
-            enable_all_button = f"""
-          <button type="button" onclick="moduleAll()"
-                  style="padding:10px 20px;border-radius:8px;border:none;background:var(--primary-color);color:white;cursor:pointer;font-weight:600;">
-            {html_escape.escape(l.get('module_enable_all', '▶ Включить все'))}
-          </button>"""
-        parts.append(f"""
-        <h2 style="font-size:1.2em;margin:30px 0 12px;font-weight:700;">
-          {html_escape.escape(l['module_heading'])}
-        </h2>
-        <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px;">
-          {''.join(_module_button(row) for row in rows if 'key' in row)}{enable_all_button}{sync_button}
-        </div>
-        {_module_table(rows)}
-        <p style="color:var(--gray);font-size:0.85em;margin-top:8px;">
-          {html_escape.escape(l['module_hint'])}
-        </p>
-        <p style="color:#d97706;font-size:0.82em;margin-top:6px;">
+            toolbar.append(
+                f'<button type="button" onclick="syncModules()">'
+                f'{ui_mod.esc(labels.get("module_sync", "🔄 Синхронизировать"))}</button>'
+            )
+
+        blocks.append(f"""
+        <h2>{ui_mod.esc(labels['module_heading'])}</h2>
+        <div class="toolbar">{''.join(toolbar)}</div>
+        {ui_mod.modules_table(rows)}
+        <p class="hint">{ui_mod.esc(labels['module_hint'])}</p>
+        <p class="warn-text">
           На бесплатном хостинге диск сбрасывается при деплое и засыпании:
           клоны и зависимости модулей ставятся заново, а набор включённых
-          модулей после перезапуска берётся из переменной окружения MODULES_ENABLED.
+          модулей берётся из переменной окружения MODULES_ENABLED.
         </p>
         """)
 
     if sections.get("prompt"):
-        parts.append(f"""
-        <h2 style="font-size:1.2em;margin-bottom:12px;font-weight:600;">{html_escape.escape(l['prompt_heading'])}</h2>
-        <form method="POST" action="/prompt">
-          <textarea name="prompt"
-                    style="width:100%;min-height:260px;padding:16px;border:1px solid var(--border-color);border-radius:10px;background:var(--white);color:var(--dark);font-family:'SFMono-Regular',Consolas,monospace;font-size:0.9em;line-height:1.5;resize:vertical;">{prompt_escaped}</textarea>
-          <div style="margin-top:12px;">
-            <button type="submit"
-                    style="padding:10px 20px;border-radius:8px;border:none;background:var(--primary-color);color:white;cursor:pointer;font-weight:600;">
-              {html_escape.escape(l['save_prompt'])}
-            </button>
-          </div>
-        </form>
-        <p style="color:var(--gray);font-size:0.85em;margin-top:8px;">
-          {html_escape.escape(l['prompt_hint'])}
-        </p>
+        prompt_value = _read_prompt() or "— пусто, модуль использует встроенный дефолт —"
+        blocks.append(f"""
+        <h2>{ui_mod.esc(labels['prompt_heading'])}</h2>
+        <div class="card">
+          <form method="POST" action="/prompt">
+            <textarea name="prompt">{ui_mod.esc(prompt_value)}</textarea>
+            <div style="margin-top:12px">
+              <button type="submit" class="btn-primary">
+                {ui_mod.esc(labels['save_prompt'])}
+              </button>
+            </div>
+          </form>
+          <p class="hint">{ui_mod.esc(labels['prompt_hint'])}</p>
+        </div>
         """)
 
-    admin_section = ""
-    if parts or role_badge:
-        admin_section = (
-            '<section class="admin-section" '
-            'style="margin-top:50px;padding-top:30px;border-top:2px solid var(--border-color);">'
-            + role_badge
-            + "".join(parts)
-            + """<script>
-async function adminPost(url){
-  const r = await fetch(url, {method:"POST"});
-  const j = await r.json().catch(()=>({}));
-  alert(JSON.stringify(j));
-  location.reload();
-}
-async function moduleToggle(key, action){
-  const r = await fetch('/module/' + encodeURIComponent(key) + '/' + action, {method:'POST'});
-  const j = await r.json().catch(()=>({}));
-  if (!r.ok) { alert(JSON.stringify(j)); return; }
-  location.reload();
-}
-async function moduleRestart(key){
-  const r = await fetch('/module/' + encodeURIComponent(key) + '/restart', {method:'POST'});
-  const j = await r.json().catch(()=>({}));
-  if (!r.ok) { alert(JSON.stringify(j)); return; }
-  location.reload();
-}
-async function moduleAll(){
-  const r = await fetch('/modules/enable-all', {method:'POST'});
-  const j = await r.json().catch(()=>({}));
-  if (!r.ok) { alert(JSON.stringify(j)); return; }
-  document.body.innerHTML = '<div style="padding:60px;text-align:center;font-family:sans-serif;color:var(--dark)">⏳ Включаю все модули…</div>';
-  const wait = setInterval(async () => {
-    const s = await fetch('/api/modules.json', {cache:'no-store'}).then(x=>x.json()).catch(()=>null);
-    if (!s) return;
-    const mods = s.modules || [];
-    const busy = mods.some(m => m.state === 'starting' || m.state === 'restarting');
-    if (!busy) { clearInterval(wait); location.reload(); }
-  }, 2000);
-}
-async function syncModules(){
-  const r = await fetch('/sync-modules', {method: 'POST'});
-  const j = await r.json().catch(()=>({}));
-  if (r.status === 409) { alert('Синхронизация уже идёт'); return; }
-  if (!r.ok) { alert(JSON.stringify(j)); return; }
-  const btn = event && event.target;
-  if (btn) { btn.disabled = true; btn.textContent = '⏳ Синхронизация…'; }
-  const wait = setInterval(async () => {
-    const s = await fetch('/sync-status', {cache:'no-store'}).then(x=>x.json()).catch(()=>null);
-    if (!s) return;
-    if (!s.running) {
-      clearInterval(wait);
-      const errs = (s.results || []).filter(m => m.error);
-      if (errs.length) alert('Ошибки синхронизации:\\n' + errs.map(e => e.key + ': ' + e.error).join('\\n'));
-      location.reload();
-    }
-  }, 1500);
-}
-</script>"""
-            + "</section>"
-        )
-
-    html = STATUS_HTML_TEMPLATE
-
-    accent = ui["accent_color"]
-    accent_dark = _hex_shift(accent, -16)
-
-    theme = ui["theme"] if ui["theme"] in ("dark", "light", "auto") else "dark"
-    theme_attr = "" if theme == "auto" else f' data-theme="{theme}"'
-    color_scheme = "light dark" if theme == "auto" else theme
-
-    override_css = f":root {{ --primary-color: {accent}; --primary-dark: {accent_dark}; }}"
-
-    html = html.replace(
-        '<link rel="stylesheet" href="__STAYPRESENT_CSS_URL__" />',
-        f"<style>{STATUS_CSS}</style><style>{override_css}</style>",
+    return ui_mod.page(
+        title=ui["title"],
+        subtitle=ui["subtitle"],
+        body="".join(blocks),
+        theme=ui["theme"] if ui["theme"] in ("dark", "light", "auto") else "dark",
+        footer_html=_footer_html(ui, sections),
     )
-    html = html.replace(
-        '<script src="__STAYPRESENT_JS_URL__"></script>',
-        f"<script>{STATUS_JS}</script>",
-    )
-    html = html.replace(
-        '<link rel="icon" href="__STAYPRESENT_FAVICON_URL__" id="favicon">',
-        '<link rel="icon" href="data:," id="favicon">',
-    )
-
-    html = html.replace("__STAYPRESENT_TITLE__", html_escape.escape(ui["title"]))
-    html = html.replace("__STAYPRESENT_DESCRIPTION__", html_escape.escape(ui["subtitle"]))
-    html = html.replace("__STAYPRESENT_COLOR_SCHEME__", color_scheme)
-    html = html.replace("__STAYPRESENT_THEME_ATTR__", theme_attr)
-    html = html.replace("__STAYPRESENT_OG_TAGS_BLOCK__", "")
-    html = html.replace("__STAYPRESENT_FAVICON_SCRIPT__", "")
-
-    if sections.get("footer"):
-        copyright_text = (ui["footer"].get("copyright") or "").strip()
-        copyright_block = f'<p>{html_escape.escape(copyright_text)}</p>' if copyright_text else ""
-        links = ui["footer"].get("links") or []
-        if links:
-            link_html = " | ".join(
-                f'<a href="{html_escape.escape(lk["url"], quote=True)}">'
-                f'{html_escape.escape(lk["label"])}</a>'
-                for lk in links
-            )
-            links_block = f'<div class="footer-links">{link_html}</div>'
-        else:
-            links_block = ""
-    else:
-        copyright_block = ""
-        links_block = ""
-        html = html.replace('<div class="powered-by">', '<div class="powered-by" hidden>')
-
-    html = html.replace("__STAYPRESENT_COPYRIGHT_BLOCK__", copyright_block)
-    html = html.replace("__STAYPRESENT_FOOTER_LINKS_BLOCK__", links_block)
-
-    if not sections.get("status"):
-        hide_css = (
-            "<style>"
-            "body > .container > header,"
-            "body > .container > .status-summary,"
-            "body > .container > .services,"
-            "body > .container > .incidents,"
-            "body > .container > .metrics"
-            "{display:none !important;}"
-            "</style>"
-        )
-        html = html.replace("</head>", hide_css + "</head>")
-
-    if admin_section:
-        html = html.replace("      <footer>", admin_section + "\n      <footer>", 1)
-
-    return html
 
 
 def _login_page(err: str = "") -> str:
     ui = _load_ui()
-    l = ui["labels"]
-    accent = ui["accent_color"]
-    theme = ui["theme"] if ui["theme"] in ("dark", "light", "auto") else "dark"
-
-    if theme == "light":
-        bg, card, line, text, muted, input_bg = "#f8fafc", "#ffffff", "#e2e8f0", "#0f172a", "#64748b", "#f1f5f9"
-    else:
-        bg, card, line, text, muted, input_bg = "#0b1220", "#16202f", "#2d3b4e", "#e6edf3", "#94a3b8", "#0b1220"
-
-    e = f'<p style="color:#f87171;margin:0 0 1rem">{html_escape.escape(err)}</p>' if err else ""
-
-    return f"""<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{html_escape.escape(ui['title'])}</title>
-<style>
-  body{{background:{bg};color:{text};font-family:-apple-system,sans-serif;
-        display:flex;justify-content:center;align-items:center;min-height:100vh;margin:0;}}
-  .box{{background:{card};padding:2rem;border-radius:12px;border:1px solid {line};width:360px;}}
-  h1{{color:{accent};margin:0 0 0.5rem;font-size:1.4rem;}}
-  p{{color:{muted};margin:0 0 1rem;font-size:.9rem;}}
-  input{{width:100%;padding:10px 14px;margin:0 0 1rem;border:1px solid {line};border-radius:8px;
-         background:{input_bg};color:{text};box-sizing:border-box;font-size:1rem;}}
-  button{{width:100%;padding:10px;background:{accent};color:white;border:none;border-radius:8px;
-          cursor:pointer;font-weight:600;font-size:1rem;}}
-  button:hover{{opacity:.9;}}
-</style></head><body>
-<div class="box">
-  <h1>{html_escape.escape(l['login_heading'])}</h1>
-  <p>{html_escape.escape(l['login_hint'])}</p>
-  {e}
-  <form method="POST" action="/login">
-    <input type="password" name="token" placeholder="ADMIN_TOKEN" autocomplete="off">
-    <button type="submit">{html_escape.escape(l['login_button'])}</button>
-  </form>
-</div>
-</body></html>"""
+    labels = ui["labels"]
+    return ui_mod.login_page(
+        title=ui["title"],
+        heading=labels["login_heading"],
+        hint=labels["login_hint"],
+        button=labels["login_button"],
+        error=err,
+    )
 
 
 # ============================================================
@@ -751,27 +508,44 @@ def logout():
 
 @app.route("/api/status.json")
 def api_status_json():
+    """Тот же список, что и в панели, плюс сводка: совместимость со старым API."""
     if not _has_perm("view"):
         return jsonify({"error": "forbidden"}), 403
 
-    timezone = "auto"
-    time_format = "24h"
-    try:
-        with CONF_FILE.open("r", encoding="utf-8") as f:
-            cfg = yaml.safe_load(f) or {}
-        ui_cfg = cfg.get("ui") or {}
-        if isinstance(ui_cfg, dict):
-            if isinstance(ui_cfg.get("timezone"), str):
-                timezone = ui_cfg["timezone"]
-            if isinstance(ui_cfg.get("time_format"), str):
-                time_format = ui_cfg["time_format"]
-    except (FileNotFoundError, yaml.YAMLError):
-        pass
+    rows = _module_rows()
+    running = [r for r in rows if r.get("state") == "running"]
+    return jsonify({
+        "status": "ok",
+        "poll_seconds": 5,
+        "summary": {
+            "total": len([r for r in rows if "key" in r]),
+            "running": len(running),
+        },
+        "modules": rows,
+    })
 
-    data = snapshot(admin=True, timezone=timezone, time_format=time_format)
-    data["admin_available"] = False
-    data["poll_seconds"] = 5
-    return jsonify(data)
+
+@app.route("/api/logs.json")
+def api_logs_json():
+    """Последние строки логов модулей по ключу."""
+    if not _has_perm("view"):
+        return jsonify({"error": "forbidden"}), 403
+
+    key = (request.args.get("key") or "").strip()
+    lines_raw = request.args.get("lines") or "100"
+    try:
+        limit = max(1, min(500, int(lines_raw)))
+    except ValueError:
+        limit = 100
+
+    index = _index_of(key)
+
+    data = snapshot(admin=True, timezone="auto", time_format="24h")
+    services = data.get("services") or []
+    entry = services[index] if 0 <= index < len(services) else {}
+    log = entry.get("log") or []
+
+    return jsonify({"key": key, "lines": log[-limit:]})
 
 
 @app.route("/api/modules.json")

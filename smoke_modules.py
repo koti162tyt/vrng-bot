@@ -126,6 +126,21 @@ try:
     check("обычный https принят", modules.repo_url_is_safe("https://github.com/u/r.git"))
     check("git@ принят", modules.repo_url_is_safe("git@github.com:u/r.git"))
 
+    # --- 7b. нормализация ссылки из адресной строки браузера ---
+    url_cases = {
+        "https://github.com/u/r.git": "https://github.com/u/r.git",
+        "https://github.com/u/r": "https://github.com/u/r.git",
+        "https://github.com/u/r/": "https://github.com/u/r.git",
+        "https://github.com/u/r/tree/main": "https://github.com/u/r.git",
+        "https://github.com/u/r/blob/main/bot.py": "https://github.com/u/r.git",
+        "https://github.com/u/r/commits/main": "https://github.com/u/r.git",
+        "git@github.com:u/r.git": "git@github.com:u/r.git",
+        "ssh://git@host/u/r.git": "ssh://git@host/u/r.git",
+    }
+    for raw, expected in url_cases.items():
+        got = modules.normalize_repo_url(raw)
+        check(f"нормализация {raw}", got == expected, f"получено {got}")
+
     # --- 8. ошибки конфига ---
     CONF.write_text("modules:\n  - key: Bad Key!\n    repo: https://x/y.git\n", encoding="utf-8")
     try:

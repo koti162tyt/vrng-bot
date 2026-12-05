@@ -43,6 +43,40 @@ def repo_url_is_safe(url: str) -> bool:
     return Path(text).exists()
 
 
+# Хвосты, которые попадают при копировании адреса из браузера:
+# .../repo/tree/main, .../repo/blob/main/x.py, .../repo/
+_BROWSER_TAIL = ("/tree/", "/blob/", "/commits/", "/releases", "/issues", "/pulls")
+
+
+def normalize_repo_url(url: str) -> str:
+    """Приводит ссылку из адресной строки к виду, который понимает git.
+
+    GitHub-страница репозитория открывается как https://github.com/u/r/tree/main —
+    git clone по такой ссылке падает. Здесь хвост отрезается, лишние «/»
+    убираются, а суффикс .git добавляется для http(s), если его нет.
+    """
+    text = (url or "").strip()
+    if not text:
+        return text
+
+    # git@ и ssh:// оставляем как есть: там своя форма для git.
+    if text.startswith(("git@", "ssh://", "git://", "file://")):
+        return text
+
+    for tail in _BROWSER_TAIL:
+        index = text.find(tail)
+        if index != -1:
+            text = text[:index]
+            break
+
+    text = text.rstrip("/")
+
+    if text.startswith(("http://", "https://")) and not text.endswith(".git"):
+        text += ".git"
+
+    return text
+
+
 def _git(args: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess:
     env = dict(os.environ)
     env["GIT_TERMINAL_PROMPT"] = "0"     # никогда не ждать ввода пароля
@@ -64,10 +98,10 @@ def _git(args: list[str], cwd: Path | None = None) -> subprocess.CompletedProces
 
 
 def _clone_url(spec: config.ModuleSpec) -> str:
-    url = spec.location
+    url = normalize_repo_url(spec.location)
     if not repo_url_is_safe(url):
         raise ModuleError(
-            f"{spec.key}: ссылка {url!r} отклонена — разрешены https, ssh, git@ и локальные пути"
+            f"{spec.key}: ссылка {spec.location!r} отклонена — разрешены https, ssh, git@ и локальные пути"
         )
     return url
 
