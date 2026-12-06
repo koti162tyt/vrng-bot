@@ -357,6 +357,46 @@ def module_specs() -> list[ModuleSpec]:
     return specs
 
 
+def update_interval() -> float:
+    """Как часто проверять обновления модулей в git. 0 — выключить."""
+    raw = (os.getenv("MODULES_UPDATE_INTERVAL") or "").strip()
+    if raw:
+        try:
+            value = float(raw)
+            return value if value >= 0 else 0.0
+        except ValueError:
+            pass
+
+    cfg = load_conf().get("updates") or {}
+    if isinstance(cfg, dict):
+        value = cfg.get("check_interval")
+        try:
+            number = float(value)
+            if number >= 0:
+                return number
+        except (TypeError, ValueError):
+            pass
+
+    return 300.0
+
+
+def auto_update() -> bool:
+    """Подтягивать обновления автоматически, без нажатия кнопки."""
+    raw = (os.getenv("MODULES_AUTOUPDATE") or "").strip().lower()
+    if raw in ("1", "true", "yes", "да"):
+        return True
+    if raw in ("0", "false", "no", "нет"):
+        return False
+
+    cfg = load_conf().get("updates") or {}
+    if isinstance(cfg, dict):
+        value = cfg.get("auto_apply")
+        if isinstance(value, bool):
+            return value
+
+    return False
+
+
 def enabled_specs(specs: list[ModuleSpec] | None = None) -> list[ModuleSpec]:
     """Модули, которые должны работать: все объявленные с enabled != false."""
     items = module_specs() if specs is None else specs

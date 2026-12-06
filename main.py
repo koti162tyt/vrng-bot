@@ -278,6 +278,9 @@ def _module_rows() -> list[dict]:
             "deps": rt.get("deps"),
             "missing_env": rt.get("missing_env") or [],
             "env_declared": rt.get("env_declared") or [],
+            "local_revision": rt.get("local_revision"),
+            "remote_revision": rt.get("remote_revision"),
+            "update_available": rt.get("update_available", False),
             "cloned": (directory / ".git").is_dir(),
         }
         if row["present"]:
@@ -420,6 +423,16 @@ def _build_admin_html() -> str:
             toolbar.append(
                 f'<button type="button" onclick="syncModules()">'
                 f'{ui_mod.esc(labels.get("module_sync", "🔄 Синхронизировать"))}</button>'
+            )
+        if _has_perm("view") and any(r.get("local_revision") for r in rows if "key" in r):
+            toolbar.append(
+                f'<button type="button" onclick="checkUpdates()">'
+                f'{ui_mod.esc(labels.get("module_check_updates", "🔍 Проверить обновления"))}</button>'
+            )
+        if _has_perm("restart_bot") and any(r.get("update_available") for r in rows if "key" in r):
+            toolbar.append(
+                f'<button type="button" class="btn-warn" onclick="applyUpdates()">'
+                f'{ui_mod.esc(labels.get("module_apply_updates", "⬇ Обновить все"))}</button>'
             )
 
         blocks.append(f"""
@@ -691,6 +704,57 @@ def module_restart_route(key: str):
     return jsonify({"status": "restarting", "module": key})
 
 
+@app.route("/module/<key>/update", methods=["POST"])
+def module_update_route(key: str):
+    """Подтягивает обновление модуля и перезапускает, если коммит изменился."""
+    if not _has_perm("restart_bot"):
+        return jsonify({"error": "forbidden"}), 403
+
+    try:
+        specs = core_config.module_specs()
+    except core_config.ConfigError as e:
+        return jsonify({"error": str(e)}), 500
+
+    if key not in [spec.key for spec in specs]:
+        return jsonify({"error": f"unknown module: {key!r}"}), 404
+
+    def worker():
+        report = manager.update_module(key)
+        if report.get("action"):
+            print(f"[main] update {key}: {report['action']}", flush=True)
+
+    threading.Thread(target=worker, daemon=True).start()
+    return jsonify({"status": "updating", "module": key})
+
+
+@app.route("/modules/check-updates", methods=["POST"])
+def modules_check_updates_route():
+    """Спрашивает git, есть ли обновления. Ничего не меняет."""
+    if not _has_perm("view"):
+        return jsonify({"error": "forbidden"}), 403
+
+    results = manager.check_updates()
+    return jsonify({
+        "modules": results,
+        "available": [r["key"] for r in results if r.get("available")],
+    })
+
+
+@app.route("/modules/apply-updates", methods=["POST"])
+def modules_apply_updates_route():
+    """Подтягивает все доступные обновления и перезапускает изменённые."""
+    if not _has_perm("restart_bot"):
+        return jsonify({"error": "forbidden"}), 403
+
+    def worker():
+        reports = manager.apply_updates()
+        changed = [r["key"] for r in reports if r.get("changed")]
+        print(f"[main] apply-updates: обновлено {len(changed)}", flush=True)
+
+    threading.Thread(target=worker, daemon=True).start()
+    return jsonify({"status": "updating"})
+
+
 @app.route("/sync-modules", methods=["POST"])
 def sync_modules_route():
     """Клонирует/обновляет репозитории из conf.yaml в фоне.
@@ -807,6 +871,20 @@ if __name__ == "__main__":
 
     # Менеджер сам поднимает включённые модули и следит за conf.yaml.
     manager.start_reconciler()
+
+    # Проверка обновлений в git: фоном, чтобы панель не ждала сеть.
+    # MODULES_AUTOUPDATE=1 — подтягивать найденное сразу, без кнопки.
+    auto_update = core_config.auto_update()
+    update_interval = core_config.update_interval()
+    if update_interval > 0:
+        manager.start_updater(interval=update_interval, auto_apply=auto_update)
+        mode = "автоматически" if auto_update else "по кнопке"
+        print(
+            f"[main] проверка обновлений каждые {int(update_interval)} с ({mode})",
+            flush=True,
+        )
+    else:
+        print("[main] проверка обновлений выключена", flush=True)
 
     if waitress_serve is not None:
         print(f"[main] waitress на порту {PORT}", flush=True)

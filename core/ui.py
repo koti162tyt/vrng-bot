@@ -106,6 +106,15 @@ code {
 .env-list span { white-space: nowrap; }
 .env-ok { color: var(--ok-color); }
 .env-missing { color: var(--danger-color); font-weight: 600; }
+.rev-row { margin-top: 6px; font-size: 0.78rem; display: flex; gap: 8px; align-items: center; }
+.rev { color: var(--muted); font-family: "SFMono-Regular", Consolas, monospace; }
+.rev-new {
+  color: var(--warn-color);
+  font-weight: 600;
+  border: 1px solid var(--warn-color);
+  border-radius: 4px;
+  padding: 0 5px;
+}
 button, .btn {
   font-family: inherit;
   font-size: 0.88rem;
@@ -121,6 +130,7 @@ button:hover:not(:disabled) { border-color: var(--primary-color); }
 button:disabled { opacity: 0.5; cursor: not-allowed; }
 .btn-primary { background: var(--primary-color); color: #fff; border-color: transparent; }
 .btn-danger { background: var(--danger-color); color: #fff; border-color: transparent; }
+.btn-warn { background: var(--warn-color); color: #fff; border-color: transparent; }
 .toolbar { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 18px; }
 .icon-btn { padding: 9px 11px; }
 .empty { color: var(--muted); font-size: 0.9rem; }
@@ -229,6 +239,33 @@ async function moduleRestart(key) {
   if (await post('/module/' + encodeURIComponent(key) + '/restart')) location.reload();
 }
 
+async function moduleUpdate(key) {
+  if (await post('/module/' + encodeURIComponent(key) + '/update')) {
+    setBusy('⏳ Обновляю ' + key + '…');
+    location.reload();
+  }
+}
+
+async function checkUpdates() {
+  const r = await post('/modules/check-updates');
+  if (!r) return;
+  const available = r.available || [];
+  if (available.length) {
+    alert('Доступны обновления: ' + available.join(', '));
+  } else {
+    alert('Обновлений нет');
+  }
+  location.reload();
+}
+
+async function applyUpdates() {
+  if (!confirm('Подтянуть все обновления и перезапустить изменённые модули?')) return;
+  if (await post('/modules/apply-updates')) {
+    setBusy('⏳ Подтягиваю обновления…');
+    location.reload();
+  }
+}
+
 async function moduleAll() {
   if (await post('/modules/enable-all')) {
     setBusy('⏳ Включаю все модули…');
@@ -290,6 +327,24 @@ def state_label(state: str) -> str:
 # ============================================================
 # ФРАГМЕНТЫ
 # ============================================================
+def _update_html(row: dict) -> str:
+    """Пометка о доступном обновлении и текущей ревизии."""
+    if not row.get("local_revision"):
+        return ""
+
+    short = str(row["local_revision"])[:7]
+    parts = [f'<span class="rev" title="текущая ревизия">{esc(short)}</span>']
+
+    if row.get("update_available"):
+        remote = str(row.get("remote_revision") or "")[:7]
+        parts.append(
+            f'<span class="rev-new" title="в репозитории новый коммит '
+            f'{esc(remote)}">есть обновление</span>'
+        )
+
+    return '<div class="rev-row">' + " ".join(parts) + "</div>"
+
+
 def _env_list_html(row: dict) -> str:
     """Список переменных, которые модуль объявил в module.yaml."""
     declared = row.get("env_declared") or []
@@ -339,6 +394,7 @@ def module_row(row: dict) -> str:
         )
 
     env_html = _env_list_html(row)
+    update_html = _update_html(row)
 
     return f"""
       <tr data-key="{esc(row['key'])}">
@@ -350,6 +406,7 @@ def module_row(row: dict) -> str:
         <td>
           <div class="state state-{esc(state)}">{esc(state_label(state))}</div>
           {error}
+          {update_html}
           {env_html}
         </td>
         <td class="details">
@@ -380,7 +437,7 @@ def module_buttons(row: dict) -> str:
     if not present and enabled:
         return (
             '<button type="button" disabled title="Ещё не синхронизирован">'
-            'нет файлов</button>' + restart_btn
+            'нет файлов</button>' + restart_btn + update_button(row)
         )
 
     if enabled:
@@ -394,7 +451,21 @@ def module_buttons(row: dict) -> str:
             f'onclick="moduleToggle(\'{key_q}\',\'enable\')">▶ Включить</button>'
         )
 
-    return toggle + restart_btn
+    return toggle + restart_btn + update_button(row)
+
+
+def update_button(row: dict) -> str:
+    """Кнопка подтягивания обновления: подсвечена, если оно есть."""
+    if not row.get("local_revision"):
+        return ""
+
+    key_q = esc(row["key"])
+    css = "btn-warn" if row.get("update_available") else ""
+    return (
+        f'<button type="button" class="{css}" title="Подтянуть обновление из git '
+        f'и перезапустить модуль" '
+        f'onclick="moduleUpdate(\'{key_q}\')">↓</button>'
+    )
 
 
 def modules_table(rows: list[dict]) -> str:

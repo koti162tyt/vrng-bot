@@ -114,10 +114,65 @@ def module_dir(spec: config.ModuleSpec) -> Path:
     return config.MODULES_DIR / spec.key
 
 
+def local_revision(spec: config.ModuleSpec) -> str | None:
+    """Коммит, на котором сейчас стоит локальная копия модуля."""
+    dest = module_dir(spec)
+    if not (dest / ".git").exists():
+        return None
+    result = _git(["rev-parse", "HEAD"], cwd=dest)
+    if result.returncode != 0:
+        return None
+    return (result.stdout or "").strip() or None
+
+
+def remote_revision(spec: config.ModuleSpec) -> tuple[str | None, str | None]:
+    """Коммит, на который указывает ветка в удалённом репозитории.
+
+    Спрашиваем git ls-remote: это дешевле полного fetch и не трогает
+    локальную копию, поэтому подходит для периодической проверки.
+    Возвращает (ревизия, ошибка).
+    """
+    if not spec.is_git:
+        return None, None
+
+    try:
+        url = _clone_url(spec)
+    except ModuleError as e:
+        return None, str(e)
+
+    # Спрашиваем конкретную ветку, если она задана, иначе HEAD по умолчанию.
+    branch = spec.ref or "HEAD"
+    result = _git(["ls-remote", url, branch])
+    if result.returncode != 0:
+        return None, _git_error(result, "не удалось проверить обновления")
+
+    for line in (result.stdout or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] == branch:
+            return parts[0], None
+
+    # HEAD приходит одной строкой без имени ветки.
+    if branch == "HEAD":
+        for line in (result.stdout or "").splitlines():
+            parts = line.split()
+            if parts:
+                return parts[0], None
+
+    return None, None
+
+
 def sync(spec: config.ModuleSpec) -> dict:
     """Клонирует или обновляет модуль. Возвращает отчёт об операции."""
     dest = module_dir(spec)
-    report: dict[str, Any] = {"key": spec.key, "dir": str(dest), "action": None, "error": None}
+    report: dict[str, Any] = {
+        "key": spec.key,
+        "dir": str(dest),
+        "action": None,
+        "error": None,
+        "revision": None,
+        "previous": None,
+        "changed": False,
+    }
 
     if not spec.is_git:
         if not dest.is_dir():
@@ -140,6 +195,8 @@ def sync(spec: config.ModuleSpec) -> dict:
             report["error"] = _git_error(result, f"не удалось клонировать {url}")
             return report
         report["action"] = "cloned"
+        report["changed"] = True
+        report["revision"] = local_revision(spec)
         return report
 
     if not (dest / ".git").exists():
@@ -149,8 +206,12 @@ def sync(spec: config.ModuleSpec) -> dict:
         )
         return report
 
+    before = local_revision(spec)
+    report["previous"] = before
+
     if not spec.sync:
         report["action"] = "skipped"
+        report["revision"] = before
         return report
 
     fetch_args = ["fetch", "--depth", "1", "origin"]
@@ -159,14 +220,29 @@ def sync(spec: config.ModuleSpec) -> dict:
     fetched = _git(fetch_args, cwd=dest)
     if fetched.returncode != 0:
         report["error"] = _git_error(fetched, "не удалось получить обновления")
+        report["revision"] = before
+        return report
+
+    # Сравниваем с принесённым коммитом: если он тот же, перезаписывать
+    # нечего и ModuleManager не станет зря перезапускать рабочий модуль.
+    incoming = _git(["rev-parse", "FETCH_HEAD"], cwd=dest)
+    incoming_sha = (incoming.stdout or "").strip() if incoming.returncode == 0 else None
+
+    if before and incoming_sha and before == incoming_sha:
+        report["action"] = "up-to-date"
+        report["revision"] = before
         return report
 
     reset = _git(["reset", "--hard", "FETCH_HEAD"], cwd=dest)
     if reset.returncode != 0:
         report["error"] = _git_error(reset, "не удалось переключиться на полученный коммит")
+        report["revision"] = before
         return report
 
+    after = local_revision(spec)
     report["action"] = "updated"
+    report["revision"] = after
+    report["changed"] = bool(before != after)
     return report
 
 

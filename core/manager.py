@@ -21,6 +21,9 @@ from . import config, modules
 # Как часто проверять conf.yaml на изменение состава модулей.
 RECONCILE_INTERVAL = 5.0
 
+# Как часто спрашивать git, не вышло ли обновление модуля.
+UPDATE_INTERVAL = 300.0
+
 
 class ModuleRuntime:
     """Один запущенный модуль: процесс, супервизор, счётчики."""
@@ -50,6 +53,10 @@ class ModuleRuntime:
         self.missing_env: list[str] = []
         # Что модуль объявил в module.yaml — для панели.
         self.env_declared: list[dict] = []
+        # Обновления из git: локальная ревизия, удалённая и признак новизны.
+        self.local_revision: str | None = None
+        self.remote_revision: str | None = None
+        self.update_available = False
         # Клонирование: если оно ещё ни разу не удалось, надо повторять с
         # нарастающей паузой. На free Render первый clone может упасть из-за
         # сети, и модуль обязан подняться сам, когда сеть вернётся.
@@ -81,6 +88,9 @@ class ModuleRuntime:
             "deps": self.deps,
             "missing_env": list(self.missing_env),
             "env_declared": list(self.env_declared),
+            "local_revision": self.local_revision,
+            "remote_revision": self.remote_revision,
+            "update_available": self.update_available,
         }
 
 
@@ -104,6 +114,8 @@ class ModuleManager:
         self._lock = threading.Lock()
         self._runtimes: dict[str, ModuleRuntime] = {}
         self._reconciler: threading.Thread | None = None
+        self._updater: threading.Thread | None = None
+        self._auto_update = False
         # Блокировки по ключу модуля: панель и реконсилер не должны
         # одновременно клонировать и запускать один и тот же модуль.
         self._key_locks: dict[str, threading.RLock] = {}
@@ -392,6 +404,101 @@ class ModuleManager:
 
         return {"started": started, "stopped": stopped, "error": None}
 
+    # --------------------------------------------------------
+    # обновления из git
+    # --------------------------------------------------------
+    def check_update(self, key: str) -> dict:
+        """Есть ли в репозитории модуля новый коммит.
+
+        Ничего не меняет: только спрашивает удалённую ревизию через
+        ls-remote и сравнивает с локальной. Безопасно вызывать часто.
+        """
+        spec = self._spec_for(key)
+        if spec is None:
+            return {"key": key, "error": "модуль не объявлен"}
+
+        local = modules.local_revision(spec)
+        remote, error = modules.remote_revision(spec)
+
+        return {
+            "key": key,
+            "local": local,
+            "remote": remote,
+            "available": bool(remote and local and remote != local),
+            "error": error,
+        }
+
+    def check_updates(self) -> list[dict]:
+        """Проверяет все объявленные модули. Ничего не запускает."""
+        try:
+            specs = config.module_specs()
+        except config.ConfigError as e:
+            return [{"key": None, "error": str(e)}]
+
+        results = []
+        for spec in specs:
+            if not spec.is_git:
+                continue
+            report = self.check_update(spec.key)
+            with self._lock:
+                rt = self._runtimes.get(spec.key)
+                if rt is not None:
+                    rt.update_available = bool(report.get("available"))
+                    rt.remote_revision = report.get("remote")
+                    rt.local_revision = report.get("local")
+            results.append(report)
+        return results
+
+    def update_module(self, key: str) -> dict:
+        """Подтягивает обновление и перезапускает модуль, если оно было.
+
+        Возвращает отчёт: changed=False, если коммит не изменился — тогда
+        работающий процесс не трогаем.
+        """
+        spec = self._spec_for(key)
+        if spec is None:
+            return {"key": key, "error": "модуль не объявлен"}
+
+        with self._key_lock(key):
+            try:
+                report = modules.sync(spec)
+            except modules.ModuleError as e:
+                return {"key": key, "error": str(e), "changed": False}
+
+            if report.get("error"):
+                with self._lock:
+                    rt = self._runtimes.get(key)
+                    if rt is not None:
+                        rt.last_error = report["error"]
+                return report
+
+            with self._lock:
+                rt = self._runtimes.get(key)
+                if rt is not None:
+                    rt.local_revision = report.get("revision")
+                    rt.update_available = False
+
+            if not report.get("changed"):
+                print(f"[modules] {key}: обновлений нет", flush=True)
+                return report
+
+            print(
+                f"[modules] {key}: обновлён "
+                f"{(report.get('previous') or '—')[:7]} → {(report.get('revision') or '—')[:7]}",
+                flush=True,
+            )
+
+            running = False
+            with self._lock:
+                rt = self._runtimes.get(key)
+                running = rt is not None and rt.state in ("running", "starting", "restarting")
+
+            if running:
+                self._stop_locked(key, timeout=10.0)
+                self._start_locked(spec, do_sync=False)
+
+        return report
+
     def start_reconciler(self) -> None:
         """Фоновый цикл: правка conf.yaml применяется без рестарта панели."""
         if self._reconciler is not None:
@@ -404,6 +511,57 @@ class ModuleManager:
 
         self._reconciler = threading.Thread(target=loop, daemon=True, name="module-reconciler")
         self._reconciler.start()
+
+    # --------------------------------------------------------
+    # автообновление модулей
+    # --------------------------------------------------------
+    def start_updater(self, interval: float = UPDATE_INTERVAL, auto_apply: bool = False) -> None:
+        """Фоновый цикл проверки обновлений в git.
+
+        auto_apply=True — найденное обновление сразу подтягивается и модуль
+        перезапускается. Иначе только поднимается флаг для панели, и решение
+        принимает человек кнопкой.
+        """
+        if self._updater is not None:
+            return
+
+        self._auto_update = auto_apply
+
+        def loop() -> None:
+            # Первую проверку откладываем: при старте идёт клонирование.
+            if self._stop.wait(min(30.0, interval)):
+                return
+            while True:
+                try:
+                    self.check_updates()
+                    if self._auto_update:
+                        self.apply_updates()
+                except Exception as e:
+                    print(f"[modules] автообновление: {e}", flush=True)
+                if self._stop.wait(interval):
+                    return
+
+        self._updater = threading.Thread(target=loop, daemon=True, name="module-updater")
+        self._updater.start()
+
+    def apply_updates(self) -> list[dict]:
+        """Подтягивает все доступные обновления. Возвращает отчёты."""
+        reports = []
+        try:
+            specs = config.module_specs()
+        except config.ConfigError:
+            return reports
+
+        for spec in specs:
+            if not spec.is_git or not spec.sync:
+                continue
+            try:
+                report = self.update_module(spec.key)
+            except Exception as e:
+                report = {"key": spec.key, "error": str(e), "changed": False}
+            if report.get("changed") or report.get("error"):
+                reports.append(report)
+        return reports
 
     # --------------------------------------------------------
     # супервизор одного модуля
