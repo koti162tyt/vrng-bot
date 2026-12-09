@@ -108,6 +108,8 @@ code {
 .env-missing { color: var(--danger-color); font-weight: 600; }
 .rev-row { margin-top: 6px; font-size: 0.78rem; display: flex; gap: 8px; align-items: center; }
 .rev { color: var(--muted); font-family: "SFMono-Regular", Consolas, monospace; }
+.web-link { color: var(--primary-color); text-decoration: none; font-weight: 600; }
+.web-link:hover { text-decoration: underline; }
 .rev-new {
   color: var(--warn-color);
   font-weight: 600;
@@ -345,6 +347,32 @@ def _update_html(row: dict) -> str:
     return '<div class="rev-row">' + " ".join(parts) + "</div>"
 
 
+def _web_html(row: dict) -> str:
+    """Ссылка на веб-интерфейс модуля, если он его объявил."""
+    if not row.get("web"):
+        return ""
+
+    port = row.get("web_port")
+    if not port:
+        return '<div class="rev-row"><span class="rev">веб: порт не выделен</span></div>'
+
+    key_q = esc(row["key"])
+    base = f"/m/{key_q}/"
+    route = (row.get("web_path") or "").strip("/")
+
+    return (
+        '<div class="rev-row">'
+        f'<a class="web-link" href="{base}" target="_blank" rel="noopener">'
+        f"🌐 открыть интерфейс</a>"
+        f'<span class="rev" title="локальный порт модуля">{esc(port)}</span>'
+        + (
+            f'<span class="rev" title="префикс путей">{esc("/" + route)}</span>'
+            if route else ""
+        )
+        + "</div>"
+    )
+
+
 def _env_list_html(row: dict) -> str:
     """Список переменных, которые модуль объявил в module.yaml."""
     declared = row.get("env_declared") or []
@@ -395,6 +423,7 @@ def module_row(row: dict) -> str:
 
     env_html = _env_list_html(row)
     update_html = _update_html(row)
+    web_html = _web_html(row)
 
     return f"""
       <tr data-key="{esc(row['key'])}">
@@ -407,6 +436,7 @@ def module_row(row: dict) -> str:
           <div class="state state-{esc(state)}">{esc(state_label(state))}</div>
           {error}
           {update_html}
+          {web_html}
           {env_html}
         </td>
         <td class="details">

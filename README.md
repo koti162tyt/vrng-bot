@@ -153,11 +153,70 @@ name: My bot
 description: Короткое описание
 entry: bot.py            # или main.py / script.py
 working_dir: .           # рабочий каталог внутри модуля, необязательно
+web: true                # модулю нужен HTTP-интерфейс (см. ниже)
+web_path: stats          # необязательный префикс публичных путей
 env:
   MODE: production
 ```
 
 Приоритет: `modules[].entry` из `conf.yaml` важнее `module.yaml`.
+
+## Веб-интерфейсы модулей
+
+**Модули не открывают порт наружу.** Единственный внешний порт держит
+панель: иначе на хостинге с одним портом модули просто не поднимутся.
+
+Если модулю нужны свои HTTP-пути, он объявляет это в манифесте:
+
+```yaml
+web: true
+web_path: stats        # необязательно
+```
+
+Тогда панель:
+
+1. выделяет модулю **локальный** порт на `127.0.0.1` и отдаёт его в env;
+2. проксирует к нему запросы по адресу `/m/<ключ>/...`;
+3. показывает в панели ссылку «🌐 открыть интерфейс».
+
+```
+браузер → панель:8080/m/alpha/some/path?x=1
+панель  → 127.0.0.1:<порт alpha>/some/path?x=1
+```
+
+Модуль получает в окружении:
+
+| Переменная | Значение |
+|---|---|
+| `PANEL_MODULE_PORT` | порт, который нужно слушать |
+| `PANEL_MODULE_HOST` | всегда `127.0.0.1` |
+| `PANEL_MODULE_KEY` | ключ модуля в панели |
+| `PANEL_PUBLIC_PATH` | публичный префикс, например `/stats` |
+
+Порт закрепляется за модулем в файле `module-ports.json` рядом с каталогом
+клонов, поэтому ссылки не меняются после перезапуска панели или модуля.
+Прокси закрыт тем же токеном, что и панель.
+
+Простой сервер внутри модуля:
+
+```python
+import os
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+port = int(os.environ["PANEL_MODULE_PORT"])
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b"ok"
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+HTTPServer(("127.0.0.1", port), Handler).serve_forever()
+```
+
+Модуль без `web: true` порт не получает и наружу ничего не отдаёт.
 
 ## Переменные окружения
 
@@ -222,6 +281,7 @@ updates:
 | `/api/status.json` | GET | сводка и список модулей |
 | `/api/modules.json` | GET | состояние модулей для автообновления |
 | `/api/logs.json?key=<key>` | GET | последние строки лога модуля |
+| `/m/<key>/...` | ANY | прокси к веб-интерфейсу модуля (если у него `web: true`) |
 | `/module/<key>/enable` | POST | включить модуль на ходу |
 | `/module/<key>/disable` | POST | выключить модуль, не трогая соседей |
 | `/module/<key>/restart` | POST | перезапустить один модуль |
@@ -296,6 +356,7 @@ Free tier накладывает три ограничения, и раннер 
 ```bash
 python smoke_modules.py   # реестр: клон, обновление, границы путей, ошибки конфига
 python smoke_updates.py   # динамическая подгрузка: ревизии, перезапуск на новом коммите
+python smoke_webpaths.py  # веб-пути модуля: локальный порт и прокси панели
 python smoke_envdecl.py   # объявление env самим модулем
 python smoke_envsubst.py  # подстановка ${VAR} в окружение модуля
 python smoke_autoname.py  # имя из репозитория и описание из README

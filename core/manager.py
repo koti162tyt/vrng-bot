@@ -57,6 +57,9 @@ class ModuleRuntime:
         self.local_revision: str | None = None
         self.remote_revision: str | None = None
         self.update_available = False
+        # Веб-интерфейс модуля: слушает локальный порт, панель проксирует.
+        self.web = False
+        self.web_path = ""
         # Клонирование: если оно ещё ни разу не удалось, надо повторять с
         # нарастающей паузой. На free Render первый clone может упасть из-за
         # сети, и модуль обязан подняться сам, когда сеть вернётся.
@@ -91,6 +94,8 @@ class ModuleRuntime:
             "local_revision": self.local_revision,
             "remote_revision": self.remote_revision,
             "update_available": self.update_available,
+            "web": self.web,
+            "web_path": self.web_path,
         }
 
 
@@ -244,6 +249,8 @@ class ModuleManager:
         with self._lock:
             rt.missing_env = missing_env
             rt.env_declared = declared
+            rt.web = bool(launch.get("web"))
+            rt.web_path = launch.get("web_path") or ""
 
         if missing_env:
             print(

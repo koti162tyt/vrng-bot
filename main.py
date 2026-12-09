@@ -24,6 +24,7 @@ from flask import Flask, Response, jsonify, request
 
 from core import config as core_config
 from core import modules as core_modules
+from core import proxy as core_proxy
 from core import ui as ui_mod
 from core.manager import ModuleManager
 
@@ -281,6 +282,9 @@ def _module_rows() -> list[dict]:
             "local_revision": rt.get("local_revision"),
             "remote_revision": rt.get("remote_revision"),
             "update_available": rt.get("update_available", False),
+            "web": rt.get("web", False),
+            "web_path": rt.get("web_path") or "",
+            "web_port": core_modules.local_port(spec.key),
             "cloned": (directory / ".git").is_dir(),
         }
         if row["present"]:
@@ -543,6 +547,41 @@ def api_status_json():
         },
         "modules": rows,
     })
+
+
+@app.route("/m/<key>/", defaults={"subpath": ""},
+           methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"])
+@app.route("/m/<key>/<path:subpath>",
+           methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"])
+def module_proxy(key: str, subpath: str):
+    """Проксирует запрос веб-интерфейсу модуля на его локальный порт.
+
+    Модули не занимают внешний порт: единственный вход — эта панель.
+    """
+    if not _has_perm("view"):
+        return jsonify({"error": "forbidden"}), 403
+
+    # Сначала проверяем, что модуль вообще объявлен и просит веб-интерфейс.
+    try:
+        declared = {spec.key: spec for spec in core_config.module_specs()}
+    except core_config.ConfigError as e:
+        return Response(str(e), status=500, mimetype="text/plain")
+
+    spec = declared.get(key)
+    if spec is None:
+        return Response(
+            f"Модуль {key!r} не объявлен в conf.yaml",
+            status=404,
+            mimetype="text/plain",
+        )
+
+    port = core_modules.local_port(key)
+    if port is None:
+        # Порты хранятся в файле и переживают перезапуск панели; если модулю
+        # его ещё не выдавали, выделяем сейчас — это безопасно.
+        port = core_modules.reserve_local_port(key)
+
+    return core_proxy.proxy_request(port, subpath)
 
 
 @app.route("/api/logs.json")

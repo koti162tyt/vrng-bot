@@ -9,11 +9,14 @@ modules/ внутри проекта и запускает точку входа
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +33,11 @@ PIP_TIMEOUT = 600
 
 class ModuleError(RuntimeError):
     """Модуль нельзя синхронизировать или запустить."""
+
+
+# Выданные модулям локальные порты: key → port.
+_port_lock = threading.Lock()
+_port_assignments: dict[str, int] = {}
 
 
 def repo_url_is_safe(url: str) -> bool:
@@ -642,6 +650,98 @@ def find_entry(spec: config.ModuleSpec) -> tuple[str, dict]:
     return str(target), manifest
 
 
+def _ports_file() -> Path:
+    """Файл с закреплёнными портами модулей.
+
+    Порты держим на диске, а не только в памяти: панель и процесс запуска
+    модуля — разные процессы, и порт должен быть одним и тем же. Файл
+    переживает перезапуск панели, поэтому ссылки на интерфейсы не меняются.
+    """
+    return config.MODULES_DIR.parent / "module-ports.json"
+
+
+def _load_ports() -> dict[str, int]:
+    try:
+        raw = _ports_file().read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(k): int(v) for k, v in data.items() if isinstance(v, int)}
+
+
+def _save_ports(ports: dict[str, int]) -> None:
+    try:
+        path = _ports_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(ports, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def reserve_local_port(key: str) -> int:
+    """Выделяет локальный порт 127.0.0.1 для HTTP модуля.
+
+    Порт закрепляется за модулем в файле, чтобы при перезапуске и панели,
+    и модуля он оставался тем же. Слушается только loopback — внешний
+    порт панели не занимается.
+    """
+    with _port_lock:
+        stored = _load_ports()
+
+        known = _port_assignments.get(key) or stored.get(key)
+        if known is not None and _port_free(known):
+            _port_assignments[key] = known
+            return known
+
+        for _ in range(200):
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                probe.bind(("127.0.0.1", 0))
+                candidate = probe.getsockname()[1]
+            if _port_free(candidate):
+                _port_assignments[key] = candidate
+                stored[key] = candidate
+                _save_ports(stored)
+                return candidate
+
+    raise ModuleError(f"{key}: не удалось найти свободный локальный порт")
+
+
+def _port_free(port: int) -> bool:
+    """Свободен ли порт на loopback прямо сейчас."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+    return True
+
+
+def release_local_port(key: str) -> None:
+    """Забывает порт модуля: при следующем запуске можно взять другой."""
+    with _port_lock:
+        _port_assignments.pop(key, None)
+        stored = _load_ports()
+        if key in stored:
+            stored.pop(key, None)
+            _save_ports(stored)
+
+
+def local_port(key: str) -> int | None:
+    """Порт, выданный модулю, если он просил веб-интерфейс.
+
+    Читается и из памяти процесса запуска модуля, и с диска — чтобы панель,
+    работающая отдельным процессом, видела тот же порт.
+    """
+    with _port_lock:
+        known = _port_assignments.get(key)
+        if known is not None:
+            return known
+        return _load_ports().get(key)
+
+
 def launch_spec(spec: config.ModuleSpec) -> dict:
     """Всё, что нужно супервизору: файл, рабочий каталог, подпись, env."""
     entry_path, manifest = find_entry(spec)
@@ -696,6 +796,21 @@ def launch_spec(spec: config.ModuleSpec) -> dict:
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
 
+    # Модуль не открывает порт наружу: единственный внешний порт держит
+    # панель. Если модулю нужны свои HTTP-пути, он слушает ЛОКАЛЬНО на
+    # 127.0.0.1 выделенного порта, а панель проксирует запросы к нему.
+    route = str(manifest.get("web_path") or "").strip()
+    route = "/" + route.strip("/") if route.strip("/") else ""
+
+    env["PANEL_MODULE_KEY"] = spec.key
+    env["PANEL_PUBLIC_PATH"] = route
+    # Модуль сам объявляет, нужен ли ему локальный порт.
+    env["PANEL_MODULE_HOST"] = "127.0.0.1"
+
+    if manifest.get("web"):
+        port = reserve_local_port(spec.key)
+        env["PANEL_MODULE_PORT"] = str(port)
+
     return {
         "key": spec.key,
         "entry": entry_path,
@@ -705,6 +820,8 @@ def launch_spec(spec: config.ModuleSpec) -> dict:
         "env": env,
         "missing_env": missing_env,
         "required_missing": required_missing,
+        "web_path": route,
+        "web": bool(manifest.get("web")),
     }
 
 
