@@ -99,6 +99,20 @@ class ModuleRuntime:
         }
 
 
+def _module_command(entry: str, env: dict) -> list[str]:
+    """Команда запуска модуля.
+
+    Если у модуля есть свои зависимости, стартуем через загрузчик из
+    core.isolate: он ставит каталог deps первым в sys.path и убирает из
+    поиска чужие копии тех же пакетов. Без этого системный flask и
+    модульный werkzeug смешивались и модуль падал на импорте.
+    """
+    if env.get("PANEL_DEPS_DIR"):
+        loader = str(config.ROOT / "core" / "isolate.py")
+        return [sys.executable, "-u", loader, entry]
+    return [sys.executable, "-u", entry]
+
+
 class ModuleManager:
     """Держит по супервизору на каждый включённый модуль."""
 
@@ -593,7 +607,7 @@ class ModuleManager:
             env.update(launch.get("env") or {})
             try:
                 proc = subprocess.Popen(
-                    [sys.executable, "-u", entry],
+                    _module_command(entry, env),
                     cwd=workdir,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
