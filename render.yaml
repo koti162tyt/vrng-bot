@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: module-runner
+    name: collibri
     runtime: python
     plan: free
     buildCommand: "bash build.sh"

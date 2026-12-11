@@ -13,7 +13,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-ROOT = Path(r"C:\Users\Kotik\Desktop\py\vrng-bot")
+ROOT = Path(__file__).resolve().parent
 TMP = Path(tempfile.mkdtemp(prefix="webpaths-"))
 REPO = TMP / "web-module"
 CONF = TMP / "conf.yaml"

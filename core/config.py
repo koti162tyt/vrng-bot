@@ -58,8 +58,8 @@ def key_from_location(location: str) -> str:
     return name[:64]
 
 DEFAULT_BRAND = {
-    "title": "Панель управления",
-    "subtitle": "Статус сервиса и управление модулями",
+    "title": "Collibri",
+    "subtitle": "Ядро для запуска спец модулей с веб-панелью управления",
 }
 
 DEFAULT_SUPERVISOR = {

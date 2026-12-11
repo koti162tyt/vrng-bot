@@ -148,8 +148,8 @@ def _has_perm(perm: str) -> bool:
 # UI-КОНФИГ ИЗ YAML
 # ============================================================
 UI_DEFAULTS = {
-    "title": "Панель управления",
-    "subtitle": "Статус сервиса и управление модулями",
+    "title": "Collibri",
+    "subtitle": "Ядро для запуска спец модулей с веб-панелью управления",
     "theme": "dark",
     "accent_color": "#f63b3b",
     "sections": {
@@ -170,7 +170,7 @@ UI_DEFAULTS = {
         "prompt_heading": "📝 Системный промпт",
         "save_prompt": "💾 Сохранить промпт",
         "prompt_hint": "Файл: system_prompt.txt. Изменения применяются со следующего сообщения.",
-        "login_heading": "Панель управления",
+        "login_heading": "Collibri",
         "login_hint": "Введи токен доступа",
         "login_button": "Войти",
     },

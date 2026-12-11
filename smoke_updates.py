@@ -8,7 +8,7 @@ import threading
 import time
 from pathlib import Path
 
-ROOT = Path(r"C:\Users\Kotik\Desktop\py\vrng-bot")
+ROOT = Path(__file__).resolve().parent
 TMP = Path(tempfile.mkdtemp(prefix="updates-"))
 REPO = TMP / "live-module"
 CONF = TMP / "conf.yaml"
