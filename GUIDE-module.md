@@ -1,0 +1,692 @@
+# Гайд по созданию модуля для Collibri
+
+Практическое руководство: как написать модуль с нуля, положить его в
+репозиторий и подключить к ядру. Всё описанное проверено на живом ядре.
+
+---
+
+## 1. Что такое модуль
+
+Модуль — это **отдельный git-репозиторий**. Ядро Collibri:
+
+1. клонирует репозиторий в свою папку `modules/<ключ>`;
+2. ставит его зависимости в изолированный каталог;
+3. запускает точку входа **отдельным процессом**;
+4. читает его stdout в лог панели и перезапускает при падении.
+
+Модули работают параллельно и изолированно: падение одного не задевает
+ядро и соседей, обновление одного не перезапускает остальные.
+
+Минимальный модуль — **два файла**: `module.yaml` и файл-точка входа.
+
+```
+my-module/
+├── module.yaml        обязателен: манифест
+├── bot.py             точка входа (любое имя, задаётся в манифесте)
+└── requirements.txt   необязателен: зависимости
+```
+
+---
+
+## 2. Быстрый старт
+
+### Шаг 1. Манифест
+
+Создай `module.yaml` в корне репозитория:
+
+```yaml
+name: "My module"
+description: "Что делает модуль, одной строкой"
+entry: bot.py
+```
+
+Поля `name` и `description` необязательны: если их нет, ядро возьмёт имя
+из названия репозитория (`my-bot` → `My Bot`), а описание — первый абзац
+`README.md` без разметки.
+
+`entry` обязателен (или `main`, или `script`). Это файл, который ядро
+запустит.
+
+### Шаг 2. Точка входа
+
+Создай `bot.py`:
+
+```python
+import sys
+import time
+
+def log(message: str) -> None:
+    # flush=True обязателен: без него ядро не увидит лог вовремя.
+    print(f"[my-module] {message}", flush=True)
+
+def main() -> int:
+    log("старт")
+
+    while True:
+        log("работаю")
+        time.sleep(5)
+
+if __name__ == "__main__":
+    sys.exit(main())
+```
+
+Всё. Модуль уже пригоден для запуска.
+
+### Шаг 3. Репозиторий и подключение
+
+```bash
+git init -b main
+git add .
+git commit -m "Первый модуль"
+git remote add origin https://github.com/ПОЛЬЗОВАТЕЛЬ/my-module.git
+git push -u origin main
+```
+
+В `conf.yaml` ядра:
+
+```yaml
+modules:
+  - repo: https://github.com/ПОЛЬЗОВАТЕЛЬ/my-module
+```
+
+Ядро склонирует модуль и запустит его само. Включать вручную не нужно:
+объявление в конфиге — и есть включение.
+
+---
+
+## 3. Правила, которые ядро предъявляет к модулю
+
+### 3.1. Работай при cwd = корень репозитория
+
+Ядро запускает процесс с рабочим каталогом = папка модуля. Но полагаться
+на это не стоит: считай пути от файла.
+
+```python
+import os
+from pathlib import Path
+
+# Плохо: сломается, если запустят из другого каталога.
+data = open("state.json")
+
+# Хорошо:
+MODULE_ROOT = Path(__file__).resolve().parent
+data = open(MODULE_ROOT / "state.json")
+```
+
+### 3.2. Не открывай порт наружу
+
+Внешний порт у ядра **один**. Если модуль попытается занять свой, на
+хостинге с одним портом он просто не поднимется.
+
+Нужен HTTP — слушай **локальный** порт, который выдаст ядро (см. § 6).
+
+### 3.3. Писать логи в stdout с flush
+
+Ядро читает stdout процесса построчно и показывает в панели. Поэтому:
+
+```python
+print("сообщение", flush=True)   # хорошо
+print("сообщение")               # может не дойти вовремя — буфер
+logging.basicConfig(stream=sys.stdout)  # тоже годится
+```
+
+В stderr — только настоящие ошибки. Ядро сливает оба потока в один лог.
+
+### 3.4. Коды выхода
+
+| Код | Значение | Что делает ядро |
+|---|---|---|
+| `0` | штатное завершение или остановка сигналом | не перезапускает |
+| не `0` | падение | перезапустит (до `max_restarts`, по умолчанию 5) |
+
+Если модуль исчерпал лимит рестартов, ядро оставит его в состоянии
+**ошибка** и не будет воскрешать само — чтобы падение в цикле не крутилось
+бесконечно. Поднять можно кнопкой в панели.
+
+### 3.5. Обработка остановки
+
+Ядро гасит модуль сигналом. Оформи аккуратно:
+
+```python
+import signal
+import sys
+
+class Shutdown:
+    def __init__(self):
+        self.requested = False
+
+    def install(self):
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                signal.signal(sig, self._handle)
+            except (ValueError, OSError):
+                pass          # сигнал недоступен на этой платформе
+
+    def _handle(self, signum, frame):
+        self.requested = True
+
+shutdown = Shutdown()
+shutdown.install()
+
+while not shutdown.requested:
+    ...  # работа
+```
+
+**Важно про Windows:** `terminate()` убивает процесс сразу, не доставляя
+SIGTERM. Поэтому остановку по сигналу там проверить нельзя — используй
+флаг `--once` для тестов (см. § 8).
+
+---
+
+## 4. Манифест полностью
+
+```yaml
+# Имя и описание. Необязательны: без них ядро возьмёт имя репозитория
+# и первый абзац README.
+name: "My module"
+description: "Короткое описание для панели"
+
+# Точка входа. Одно из: entry | main | script. Обязательно.
+entry: bot.py
+
+# Рабочий каталог внутри модуля. Необязательно, по умолчанию корень.
+working_dir: "."
+
+# Веб-интерфейс. См. § 6.
+web: true
+web_path: stats
+
+# Требования к окружению. См. § 5.
+env:
+  API_TOKEN:
+    required: true
+    description: "токен доступа к API"
+  LOG_LEVEL:
+    default: "info"
+  WEBHOOK:
+    description: "URL для уведомлений"
+  SHARED_SECRET:
+    value: "${SHARED_SECRET}"
+    secret: true
+```
+
+Все поля, кроме точки входа, необязательны.
+
+---
+
+## 5. Переменные окружения
+
+Модуль **сам объявляет**, что ему нужно. Три формы записи:
+
+```yaml
+env:
+  # 1. Просто значение — как есть.
+  HEALTH_PORT: "off"
+
+  # 2. Объявление с параметрами.
+  API_TOKEN:
+    required: true              # без неё модуль не запустится
+    description: "токен API"    # видно в панели
+
+  LOG_LEVEL:
+    default: "info"             # подставится, если переменной нет
+
+  # 3. Подстановка из окружения ядра: секрет живёт в настройках панели,
+  #    а не в репозитории.
+  SHARED_SECRET:
+    value: "${SHARED_SECRET}"
+    secret: true
+```
+
+### Приоритет источников
+
+```
+значение в conf.yaml ядра  →  объявление в module.yaml  →  окружение  →  default
+```
+
+### Поведение
+
+| Ситуация | Что делает ядро |
+|---|---|
+| обязательная не задана | **не запускает модуль**, пишет в лог и панель, какой переменной нет |
+| необязательной нет | запускает, в панели помечает её ✗ |
+| `${VAR}`, а VAR не задана | подставляет пустую строку |
+| default задан | подставляет его |
+
+### Почему `${...}`, а не сами токены
+
+Держать токены в репозитории нельзя, а в манифесте нужны имена. Поэтому:
+
+```yaml
+env:
+  DISCORD_TOKEN: "${DISCORD_TOKEN}"
+```
+
+Ядро подставит значение из своего окружения. На Render — переменная в
+настройках сервиса, локально — в переменных среды.
+
+> **Не оставляй литерал `${VAR}` без подстановки.** До исправления ядро
+> передавало модулю строку `${DISCORD_TOKEN}` как значение, и модуль
+> принимал её за настоящий токен, падая позже с невнятной ошибкой.
+
+---
+
+## 6. Веб-интерфейс модуля
+
+Модуль **не занимает внешний порт**. Если нужны свои HTTP-пути:
+
+```yaml
+web: true
+web_path: stats        # необязательный префикс
+```
+
+Ядро:
+
+1. выдаёт модулю **локальный** порт на `127.0.0.1`;
+2. проксирует к нему запросы по `/m/<ключ>/...`;
+3. показывает в панели ссылку «🌐 открыть интерфейс».
+
+```
+браузер → ядро:8080/m/my-module/stats
+ядро    → 127.0.0.1:<порт>/stats
+```
+
+### Что получает модуль
+
+| Переменная | Значение |
+|---|---|
+| `PANEL_MODULE_PORT` | порт для прослушивания |
+| `PANEL_MODULE_HOST` | всегда `127.0.0.1` |
+| `PANEL_MODULE_KEY` | ключ модуля в панели |
+| `PANEL_PUBLIC_PATH` | публичный префикс, например `/stats` |
+
+Порт закрепляется за модулем и переживает перезапуски.
+
+### Минимальный сервер на стандартной библиотеке
+
+```python
+import json
+import os
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+PORT = int(os.environ["PANEL_MODULE_PORT"])
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = json.dumps({"status": "ok"}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass          # логи запросов пишет ядро
+
+ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+```
+
+Сервер поднимай в отдельном потоке, чтобы не блокировать работу модуля.
+
+### Flask в модуле
+
+Можно, но с оговорками:
+
+```python
+import os
+from flask import Flask
+
+app = Flask("my-module")
+
+@app.route("/stats")
+def stats():
+    return {"ok": True}
+
+if __name__ == "__main__":
+    app.run(
+        host="127.0.0.1",
+        port=int(os.environ["PANEL_MODULE_PORT"]),
+        use_reloader=False,   # обязательно!
+    )
+```
+
+`use_reloader=False` критичен: перезагрузчик Flask запускает **второй
+процесс**, ядро следит за одним и сбивается с PID.
+
+Flask кладётся в `requirements.txt` **модуля** — ядро поставит его
+изолированно, версия панели не пострадает.
+
+---
+
+## 7. Зависимости
+
+Свои пакеты перечисли в `requirements.txt` в корне модуля:
+
+```txt
+flask>=3.0,<4
+httpx>=0.27,<1
+```
+
+Ядро ставит их в отдельный каталог `module-deps/<ключ>` через
+`pip --target` и запускает модуль через изолятор, который ставит этот
+каталог первым в `sys.path`.
+
+### Почему изоляция обязательна
+
+Без неё вышла бы такая ошибка:
+
+```
+ImportError: cannot import name 'iter_multi_items'
+  flask    ← из системного site-packages
+  werkzeug ← из каталога модуля
+```
+
+`PYTHONPATH` идёт **после** `site-packages`, поэтому при совпадении имён
+побеждает системный пакет: модуль получал `flask` из системы и `werkzeug`
+из своего каталога, и версии не сходились. Ядро решает это загрузчиком
+`core/isolate.py`, который чистит путь и оставляет только пакеты модуля.
+
+### Что это значит для тебя
+
+- Пиши `requirements.txt` как для обычного проекта — ядро всё изолирует.
+- Не полагайся на пакеты, установленные в системе: их может не быть.
+- Версия Flask у твоего модуля может отличаться от версии ядра — это
+  нормально.
+
+### Указать свой путь к файлу зависимостей
+
+```yaml
+modules:
+  - repo: https://github.com/user/my-module
+    requirements: "backend/requirements.txt"
+```
+
+---
+
+## 8. Проверка модуля
+
+### Локально, без ядра
+
+```bash
+export API_TOKEN=test-token
+python bot.py            # работает в цикле
+python bot.py --once     # одна итерация и выход с кодом 0
+```
+
+Настоятельно рекомендуется поддержать `--once` — это единственный способ
+проверить штатный выход на Windows.
+
+### Что проверить
+
+| Проверка | Ожидание |
+|---|---|
+| без обязательной переменной | код 1 и сообщение, какой не хватает |
+| с переменными | код 0 в режиме `--once` |
+| токен в логе | замаскирован, не целиком |
+| долгий запуск | процесс живёт, пока его не остановят |
+| `web: true` | `/m/<ключ>/health` отвечает 200 |
+
+### Под ядром
+
+Подключи модуль в `conf.yaml` и смотри панель: состояние, PID, аптайм,
+рестарты, объявленные переменные, ошибки.
+
+Если модуль не поднимается, порядок разбора:
+
+1. **панель → состояние модуля** — покажет последнюю ошибку;
+2. **объявленные переменные** — ✗ означает, что ядро её не нашло;
+3. **лог модуля** — панель транслирует stdout и stderr построчно;
+4. **`/api/logs.json?key=<ключ>`** — то же в JSON, если нужен полный текст.
+
+---
+
+## 9. Разработка и обновления
+
+### Локальная папка вместо git
+
+Пока пишешь модуль, не нужно пушить каждый раз:
+
+```yaml
+modules:
+  - path: "C:/Users/я/projects/my-module"
+    name: "My module (dev)"
+```
+
+`path` и `repo` взаимоисключающие. Ядро запустит модуль прямо из папки.
+
+### Обновления из репозитория
+
+Ядро периодически спрашивает git, не появился ли новый коммит, и помечает
+в панели «есть обновление».
+
+```yaml
+updates:
+  check_interval: 300    # как часто проверять, секунды; 0 — выключить
+  auto_apply: false      # true — подтягивать сразу без нажатия
+```
+
+Обновление перезапускает **только** изменившиеся модули. Если коммит не
+сменился, процесс не трогается.
+
+Во время разработки удобнее `path` и ручной рестарт из панели.
+
+---
+
+## 10. Публикация
+
+```bash
+git add .
+git commit -m "Модуль готов"
+git push -u origin main
+```
+
+В `conf.yaml` ядра:
+
+```yaml
+modules:
+  - repo: https://github.com/user/my-module
+```
+
+Проверь, что в репозитории **нет**:
+
+- токенов и паролей (только `${VAR}` в манифесте);
+- папки `.venv`, `__pycache__`, `*.pyc`;
+- файлов состояния вроде `database.db` и `data.json` — добавь их в
+  `.gitignore`.
+
+Минимальный `.gitignore`:
+
+```
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+data/
+*.log
+*.db
+```
+
+---
+
+## 11. Частые ошибки
+
+| Симптом | Причина | Решение |
+|---|---|---|
+| `капка модуля не найдена` | ссылка не клонируется | проверь `repo`, права доступа |
+| `не задана точка входа` | нет `entry` в манифесте | добавь `entry: файл.py` |
+| `модуль требует переменные` | обязательная не задана | задай в окружении ядра |
+| модуль падает с `ImportError` | пакет не в `requirements.txt` | добавь его |
+| модуль работает, но панель показывает `ошибка` | ненулевой код выхода | проверь лог, исправь падение |
+| веб не открывается | нет `web: true` | добавь в манифест |
+| в панели нет описания | нет README | добавь `README.md` |
+| Flask не стартует, два процесса | `use_reloader=True` | поставь `False` |
+| лог пустой | нет `flush=True` | добавь во все `print` |
+
+---
+
+## 12. Чек-лист перед публикацией
+
+- [ ] `module.yaml` с полем `entry`
+- [ ] точка входа возвращает `0` при штатной остановке
+- [ ] все `print` с `flush=True`
+- [ ] обязательные переменные объявлены с `required: true`
+- [ ] секреты только через `${VAR}`, в репозитории их нет
+- [ ] `requirements.txt` со своими зависимостями
+- [ ] пути считаются от `__file__`, а не от cwd
+- [ ] если есть `web: true` — сервер слушает `PANEL_MODULE_PORT` на `127.0.0.1`
+- [ ] `use_reloader=False`, если используется Flask
+- [ ] поддержан `--once` для проверки штатного выхода
+- [ ] `.gitignore` исключает `.venv`, `__pycache__`, файлы данных
+- [ ] `README.md` с описанием — попадёт в панель
+
+---
+
+## Приложение. Готовый скелет
+
+Скопируй и замени содержимое под свою задачу.
+
+**`module.yaml`**
+
+```yaml
+name: "My module"
+description: "Короткое описание"
+entry: bot.py
+web: true
+env:
+  API_TOKEN:
+    required: true
+    description: "токен доступа к API"
+  LOG_LEVEL:
+    default: "info"
+```
+
+**`bot.py`**
+
+```python
+import os
+import signal
+import sys
+import threading
+import time
+
+from web import serve
+
+EXIT_OK = 0
+EXIT_FAILED = 1
+
+
+class Shutdown:
+    def __init__(self):
+        self.requested = False
+
+    def install(self):
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                signal.signal(sig, self._handle)
+            except (ValueError, OSError):
+                pass
+
+    def _handle(self, signum, frame):
+        print(f"[module] сигнал {signum}", flush=True)
+        self.requested = True
+
+
+def main() -> int:
+    once = "--once" in sys.argv[1:]
+    shutdown = Shutdown()
+    shutdown.install()
+
+    token = (os.getenv("API_TOKEN") or "").strip()
+    if not token:
+        print("[module] не задан API_TOKEN", flush=True)
+        return EXIT_FAILED
+
+    level = (os.getenv("LOG_LEVEL") or "info").lower()
+    print(f"[module] старт, уровень {level}", flush=True)
+
+    port = (os.getenv("PANEL_MODULE_PORT") or "").strip()
+    if port.isdigit():
+        threading.Thread(
+            target=serve, args=(int(port),), daemon=True
+        ).start()
+
+    try:
+        n = 0
+        while not shutdown.requested:
+            n += 1
+            print(f"[module] итерация {n}", flush=True)
+            if once:
+                break
+            time.sleep(5)
+    except Exception as error:
+        import traceback
+        print(f"[module] ошибка: {error}", flush=True)
+        traceback.print_exc()
+        return EXIT_FAILED
+
+    print("[module] остановлен штатно", flush=True)
+    return EXIT_OK
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+```
+
+**`web.py`**
+
+```python
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path.startswith("/health"):
+            payload = {"status": "ok"}
+        else:
+            payload = {"path": self.path}
+
+        body = json.dumps(payload).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+def serve(port: int) -> None:
+    ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+```
+
+**`requirements.txt`** — пусто, если зависимостей нет.
+
+---
+
+## Справочник по окружению
+
+Переменные, которые ядро **само** передаёт модулю:
+
+| Переменная | Назначение |
+|---|---|
+| `PANEL_MODULE_KEY` | ключ модуля в панели |
+| `PANEL_MODULE_HOST` | `127.0.0.1`, если модулю нужен веб |
+| `PANEL_MODULE_PORT` | выделенный локальный порт |
+| `PANEL_PUBLIC_PATH` | публичный префикс, например `/stats` |
+| `PANEL_DEPS_DIR` | каталог зависимостей модуля |
+| `PYTHONPATH` | путь к зависимостям и корню ядра |
+| `PYTHONNOUSERSITE` | `1` — чужие пакеты не подмешиваются |
+
+Переменные панели (не модуля):
+
+| Переменная | Назначение |
+|---|---|
+| `ADMIN_TOKEN_OWNER` | токен владельца: все права |
+| `ADMIN_TOKEN_ADMIN` | токен админа: без жёсткого рестарта |
+| `ADMIN_TOKEN_JUNIOR` | токен наблюдателя: только просмотр |
+| `MODULES_ENABLED` | какие модули запускать: `all`, `all,-gamma`, `alpha,beta` |
+| `MODULES_UPDATE_INTERVAL` | как часто проверять обновления, секунды |
+| `MODULES_AUTOUPDATE` | `1` — подтягивать обновления автоматически |
